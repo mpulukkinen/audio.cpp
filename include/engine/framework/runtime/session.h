@@ -36,6 +36,8 @@ enum class VoiceTaskKind {
     Svc,
     Midi,
     TurnDetection,
+    WakeWord,
+    AudioClassification,
 };
 
 enum class RunMode {
@@ -137,6 +139,8 @@ enum class ArtifactKind {
     TranscriptAlignment,
     DiarizationState,
     VadState,
+    // Keep last: the request reader in app/cli/request.cpp checks at build
+    // time that it names every kind up to this one.
     Custom,
 };
 
@@ -217,6 +221,18 @@ struct TaskResult {
     std::vector<VoiceArtifact> output_artifacts;
 };
 
+// How the word_timestamps of a stream event relate to those of earlier events.
+enum class WordTimestampsUpdate {
+    // The whole list so far, replacing earlier ones; the session may still
+    // change its last word (extend it, move its end).
+    Replace,
+    // The whole list so far, every word final: the session keeps back a word
+    // it is still decoding.
+    ReplaceFinal,
+    // Committed words that follow the earlier ones.
+    Append,
+};
+
 struct StreamEvent {
     std::vector<VoiceActivityEvent> voice_activity;
     std::optional<Transcript> partial_text = std::nullopt;
@@ -224,8 +240,12 @@ struct StreamEvent {
     std::vector<NamedAudioBuffer> named_audio_outputs;
     std::vector<SpeakerTurn> speaker_turns;
     std::vector<WordTimestamp> word_timestamps;
+    WordTimestampsUpdate word_timestamps_update = WordTimestampsUpdate::Replace;
     std::vector<VoiceArtifact> output_artifacts;
     bool is_final = false;
+    // Revisable whole-transcript hypothesis; clients replace their provisional
+    // display. partial_text remains append-only committed text. Opt-in only.
+    std::optional<Transcript> partial_text_snapshot = std::nullopt;
 };
 
 enum class StreamingInputKind {

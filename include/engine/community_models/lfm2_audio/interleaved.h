@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/framework/chat/reply.h"
+
 // LFM2.5-Audio interleaved generation, the speech-to-speech chat mode of
 // liquid-audio's README (LFM2AudioModel.generate_interleaved,
 // model/lfm2_audio.py). The reply alternates a fixed number of text tokens
@@ -28,15 +30,17 @@ struct Lfm2InterleavedOptions {
     int64_t audio_steps = 0;  // audio frames per block
     // Text tokens and audio frames together, the reference's max_new_tokens.
     int64_t max_steps = 512;
-    // The README samples audio at temperature 1.0 with top-k 4; text is greedy.
+    // The README samples audio at temperature 1.0 with top-k 4 and leaves
+    // text greedy. Sampled text draws from its own stream of the same seed.
     Lfm2AudioSampling sampling{1.0f, 4, 0};
+    Lfm2TextSampling text_sampling;
+    // How the prompt runs: Chunked for a turn after earlier ones, whose
+    // prompt holds the whole conversation.
+    Lfm2Prefill prefill = Lfm2Prefill::OneShot;
 };
 
 // One step of a reply: a text token, or the codes of an audio frame.
-struct Lfm2ReplyStep {
-    int32_t token = -1;          // -1 for an audio frame
-    std::vector<int32_t> codes;  // empty for a text token
-};
+using Lfm2ReplyStep = chat::ReplyStep;
 
 // The backbone and depthformer are borrowed and must outlive the generator;
 // one generator runs at a time.

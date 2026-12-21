@@ -7,9 +7,12 @@
 #include "engine/framework/text/chunking.h"
 #include "engine/framework/text/chinese_normalization.h"
 #include "engine/framework/text/text_normalization.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/models/fireredtts3/pipeline.h"
 
+#include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace engine::models::fireredtts3 {
@@ -19,7 +22,29 @@ constexpr const char * kFamily = "fireredtts3";
 constexpr const char * kBaseName = "FireRedTTS3 Base";
 constexpr const char * kInstructName = "FireRedTTS3 Instruct";
 constexpr int64_t kDefaultTextChunkSize = 600;
+constexpr int64_t kDefaultCjkTextChunkSize = 80;
 constexpr size_t kDefaultReferenceCacheSlots = 4;
+
+// The official runtime splits Chinese into sentences of about 80 characters. A 600-codepoint chunk of hanzi, kana or
+// Hangul is far longer than what the model was trained on: it falls into babble or stops early, and its end is lost.
+// Edits rewrite a given recording, so their text stays whole as before.
+int64_t default_text_chunk_size(const runtime::TaskRequest & request) {
+    if (request.audio_input.has_value() || !request.text_input.has_value()) {
+        return kDefaultTextChunkSize;
+    }
+    const std::string_view text = request.text_input->text;
+    // Keep the checkpoint's budget heuristic as data, not a framework script policy.
+    static const std::vector<std::vector<text::CodepointRange>> groups{
+        {{0x3040, 0x30FF}, {0x3400, 0x4DBF}, {0x4E00, 0x9FFF}, {0xAC00, 0xD7A3}},
+        {{'0', '9'}, {'A', 'Z'}, {'a', 'z'}, {0x80, 0x7FF}},
+    };
+    try {
+        const auto counts = text::count_codepoints(text, groups);
+        return counts[0] > counts[1] ? kDefaultCjkTextChunkSize : kDefaultTextChunkSize;
+    } catch (const std::invalid_argument & error) {
+        throw runtime::InvalidRequestError(std::string("FireRedTTS3 text is not valid UTF-8: ") + error.what());
+    }
+}
 
 const char * variant_name(FireRedTTS3Variant variant) {
     return variant == FireRedTTS3Variant::Instruct ? kInstructName : kBaseName;
@@ -131,7 +156,7 @@ FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & re
         request.audio_input.has_value() ? "acoustic_edit" : "instruct_tts");
     FireRedTTS3InstructRequest out;
     out.text = request.text_input.has_value() ? request.text_input->text : "";
-    out.instruction = runtime::find_option(request.options, {"instruction"}).value_or("");
+    out.instruction = runtime::find_option(request.options, {"instruct", "instruction"}).value_or("");
     if (mode == "instruct_tts") {
         if (out.text.empty()) {
             throw std::runtime_error("FireRedTTS3 Instruct clone requires text input");
@@ -184,7 +209,7 @@ FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & re
 
 std::vector<runtime::TaskRequest> split_request(const runtime::TaskRequest & request) {
     const int64_t text_chunk_size =
-        engine::text::parse_text_chunk_size_override(request.options).value_or(kDefaultTextChunkSize);
+        engine::text::parse_text_chunk_size_override(request.options).value_or(default_text_chunk_size(request));
     if (text_chunk_size <= 0) {
         throw std::runtime_error("FireRedTTS3 text_chunk_size must be positive");
     }
@@ -301,8 +326,12 @@ runtime::RunMode FireRedTTS3Session::run_mode() const {
 }
 
 void FireRedTTS3Session::prepare(const runtime::SessionPreparationRequest & request) {
+    auto validation_options = request.options;
+    validation_options.erase("instruct");
+    validation_options.erase("instruction");
+    (void)runtime::find_option(request.options, {"instruct", "instruction"});
     runtime::validate_spec_backed_request_options(
-        request.options,
+        validation_options,
         *contract_,
         variant_name(assets_->variant));
     mark_prepared();
@@ -311,8 +340,12 @@ void FireRedTTS3Session::prepare(const runtime::SessionPreparationRequest & requ
 runtime::TaskResult FireRedTTS3Session::run(const runtime::TaskRequest & request) {
     const auto wall_start = std::chrono::steady_clock::now();
     const bool is_instruct = is_instruct_variant(assets_->variant);
+    auto validation_options = request.options;
+    validation_options.erase("instruct");
+    validation_options.erase("instruction");
+    (void)runtime::find_option(request.options, {"instruct", "instruction"});
     runtime::validate_spec_backed_request_options(
-        request.options,
+        validation_options,
         *contract_,
         variant_name(assets_->variant));
     require_prepared(is_instruct ? "FireRedTTS3 Instruct run" : "FireRedTTS3 Base run");

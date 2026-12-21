@@ -1,6 +1,26 @@
 # Stable Audio
 
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
+
 Stable Audio is wired as `--family stable_audio --task gen`. It generates music or sound effects from text, and the music model can condition generation on input audio for init-audio or inpainting workflows.
+
+## Stable Audio 3 Medium
+
+Use the medium package for the larger Stable Audio 3 music model. It uses the same user-facing controls as the music path.
+
+| Field | Value |
+|---|---|
+| Family | `stable_audio` |
+| Model directory | `models/stable-audio-3-medium` |
+| Task | `gen` |
+| Main mode | Text-to-music |
+| Prompt language | `en` |
+| Optional audio input | Supported by the Stable Audio request path when the model package provides the needed components |
+
+```bash
+audiocpp_cli --task gen --family stable_audio --model models/stable-audio-3-medium --backend cuda --text "wide cinematic ambient music with soft piano and evolving strings" --duration-seconds 30 --out music_medium.wav
+```
 
 ## Stable Audio 3 Small Music
 
@@ -50,23 +70,6 @@ Use this package for short sound effects. It uses the same `gen` task but is int
 audiocpp_cli --task gen --family stable_audio --model models/stable-audio-3-small-sfx --backend cuda --text "footsteps on gravel, close perspective, crisp natural stone texture" --duration-seconds 8 --out sfx.wav
 ```
 
-## Stable Audio 3 Medium
-
-Use the medium package for the larger Stable Audio 3 music model. It uses the same user-facing controls as the music path.
-
-| Field | Value |
-|---|---|
-| Family | `stable_audio` |
-| Model directory | `models/stable-audio-3-medium` |
-| Task | `gen` |
-| Main mode | Text-to-music |
-| Prompt language | `en` |
-| Optional audio input | Supported by the Stable Audio request path when the model package provides the needed components |
-
-```bash
-audiocpp_cli --task gen --family stable_audio --model models/stable-audio-3-medium --backend cuda --text "wide cinematic ambient music with soft piano and evolving strings" --duration-seconds 30 --out music_medium.wav
-```
-
 ## Common Options (use directly)
 
 | Option | Values | Default | Meaning |
@@ -89,18 +92,15 @@ audiocpp_cli --task gen --family stable_audio --model models/stable-audio-3-medi
 | `num_inference_steps` | integer >= 1 | `8` | Diffusion steps. |
 | `guidance_scale` | float | `1` | Classifier-free guidance scale. |
 | `apg_scale` | float | `1` | Adaptive projected guidance scale. |
-| `sampler` | `pingpong`, `euler`, `dpmpp-2m`, `dpmpp-3m-sde` | not set | Diffusion sampler for Stable Audio 3. The foundation/medium path also accepts the DPM++ samplers. |
+| `sampler_mode` | `pingpong`, `euler` | not set | Stable Audio 3 diffusion sampler. Legacy `sampler` remains accepted. |
 | `seed` | integer >= 0 | random | Sampling seed; omitted chooses a random seed. |
 | `duration_padding_sec` | seconds | `6` | Extra generated padding before truncation. |
 | `truncate_output_to_duration` | bool | `true` | Trim decoded audio to requested duration. |
 | `chunked_decode` | bool | `true` | Decode the autoencoder in chunks. |
-| `init_noise_level` | `0..1` | `1` | Strength for audio-conditioned generation. |
+| `init_noise_level` | `[0, 1]` | `1` | Strength for audio-conditioned generation. |
 | `audio_input_kind` | `init_audio`, `inpaint_audio` | `init_audio` | How the model uses input audio. |
 | `inpaint_mask_start_sec` | comma-separated seconds | not set | Inpaint region start times. |
 | `inpaint_mask_end_sec` | comma-separated seconds | not set | Inpaint region end times. |
-| `sigma_min` | float | not set | Foundation sampler minimum noise level. |
-| `sigma_max` | float | not set | Foundation sampler maximum noise level. |
-| `rho` | float | not set | Foundation sampler noise schedule exponent. |
 
 The corresponding legacy `*_seconds` request names remain accepted. Use only
 one name for each control in a request.
@@ -109,8 +109,11 @@ one name for each control in a request.
 
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
-| `stable_audio.max_batch` | integer >= 1 | `1` | Maximum prompt batch size. |
 | `stable_audio.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | not set | Weight storage type; defaults to native. |
 | `stable_audio.mem_saver` | bool | `false` | Release staged graph/cache state after conditioner, diffusion, and autoencoder phases to reduce resident VRAM. Later requests may rebuild released graphs. |
+| `stable_audio.max_batch` | int | not set | Deprecated compatibility option. Accepted but ignored with a warning; batch size is determined by the request. |
+
+Stable Audio 3 uses the request's `batch_size` directly. No batch-capacity session
+option is needed; the encoder graph is reused until the batch size changes.
 
 For backend weight-type controls, use `audiocpp_cli --inspect --model <model-dir> --family stable_audio`.

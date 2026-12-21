@@ -1,5 +1,8 @@
 # OWSM
 
+> [!WARNING]
+> If SOXR is unavailable, a built-in resampler is used. Output may differ from the SOXR path.
+
 OWSM is ESPnet's multilingual speech recognition and speech translation family.
 The supported version is v4.
 Base (102M), Small (370M), and Medium (1B) use an E-Branchformer audio encoder
@@ -28,7 +31,7 @@ and `--segments-out segments.json`.
 
 | Option | Description |
 | --- | --- |
-| `--audio` | Input audio. Non-16 kHz input is resampled with SOXR. |
+| `--audio` | Input audio. Non-16 kHz input prefers SOXR, with a built-in sinc fallback. |
 | `--backend` | Execution backend. |
 | `--mode` | `offline` (default) or `streaming` text output from a complete audio file. |
 | `--threads` | CPU thread count. |
@@ -45,10 +48,10 @@ Use with `--request-option name=value`.
 | `target_language` | unset | Translation target. Omit for transcription. |
 | `return_timestamps` | `false` | Return utterance-level segments. |
 | `condition_on_previous_text` | `false` | Condition each window on its preceding transcript. |
-| `beam_size` | `1` | Decoder beam width. `1` is greedy; `5` matches the official Python default. |
+| `num_beams` | `1` | Decoder beam width. `1` is greedy; `5` matches the official Python default. Legacy `beam_size` remains accepted. |
 | `max_tokens` | `0` | Output token limit per window; `0` selects 374. |
 | `audio_chunk_mode` | `auto` | `auto`, `fixed`, or `none`. |
-| `audio_chunk_duration_sec` | `30` | Window duration, from 0.2 to 30 seconds. |
+| `audio_chunk_duration_sec` | `30` | Window duration, greater than 0 and at most 30 seconds. |
 
 Translation targets: `ara`, `cat`, `ces`, `cym`, `deu`, `eng`, `est`, `fas`,
 `fra`, `ind`, `ita`, `jpn`, `lav`, `mon`, `nld`, `por`, `ron`, `rus`, `slv`,
@@ -98,7 +101,7 @@ Download the selected variant's `config.yaml`, `valid.total_count.ave_5best.pth`
 `bpe.model`, and `feats_stats.npz`, preserving the upstream directory structure.
 
 ```bash
-python tests/owsm/convert_gguf.py /path/to/official-snapshot \
+python tools/gguf/owsm_convert.py /path/to/official-snapshot \
   /path/to/OWSM-GGUF/owsm-v4-base-102m-f32.gguf \
   --staging-dir /path/to/conversion-staging
 ```
