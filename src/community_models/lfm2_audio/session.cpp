@@ -1,5 +1,7 @@
 #include "engine/community_models/lfm2_audio/session.h"
+#include "engine/framework/text/codepoints.h"
 
+#include "engine/framework/assets/bundled_assets.h"
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/debug/profiler.h"
@@ -9,16 +11,18 @@
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/models/silero_vad/session.h"
+#include "engine/framework/runtime/registry.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -90,15 +94,42 @@ int64_t frame_count(const runtime::AudioBuffer & audio) {
 }
 
 // A limit under kMinChunkSeconds would turn away even the shortest chunks
-// audio_chunk_seconds allows; the spec's min matches.
+// audio_chunk_duration_sec allows; the spec's min matches.
 double parse_max_pass_seconds(const runtime::SessionOptions & options) {
     const auto value =
-        runtime::parse_finite_float_option(options.options, {"lfm2_audio.max_pass_seconds"}).value_or(kDefaultMaxPassSeconds);
+        runtime::parse_finite_float_option(options.options, {"lfm2_audio.max_pass_duration_sec", "lfm2_audio.max_pass_seconds"}).value_or(kDefaultMaxPassSeconds);
     if (value < kMinChunkSeconds) {
-        throw std::runtime_error("lfm2_audio.max_pass_seconds must be at least 1");
+        throw std::runtime_error("lfm2_audio.max_pass_duration_sec must be at least 1");
     }
 
     return value;
+}
+
+// lfm2_audio.cpu_repack: on the CPU, the kernels of ggml's CPU extra buffer
+// types (repacked, or AMX) for the matmul weights they take.
+bool parse_cpu_repack(const runtime::SessionOptions & options) {
+    const auto value = runtime::find_option(options.options, {"lfm2_audio.cpu_repack"});
+    return !value.has_value() || runtime::parse_bool_option(*value, "lfm2_audio.cpu_repack");
+}
+
+// lfm2_audio.conversation_cache_slots: how many conversations an S2S session
+// keeps the questions and prefill blocks of, for their next turns.
+size_t parse_conversation_cache_slots(const runtime::SessionOptions & options) {
+    const int64_t slots = runtime::parse_i64_option(options.options, {"lfm2_audio.conversation_cache_slots"}).value_or(4);
+    if (slots < 0) {
+        throw std::runtime_error("lfm2_audio.conversation_cache_slots must be non-negative");
+    }
+
+    if (static_cast<std::uint64_t>(slots) > static_cast<std::uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::runtime_error("lfm2_audio.conversation_cache_slots is too large");
+    }
+
+    return static_cast<size_t>(slots);
+}
+
+// Whether two questions have the same samples, bit for bit.
+bool same_samples(const std::vector<float> & a, const std::vector<float> & b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }
 
 // Checked before the audio reaches the encoder, whose graph grows with the
@@ -110,7 +141,7 @@ void require_one_pass(int64_t frames, int sample_rate, double limit, const std::
     if (frames > std::llround(limit * sample_rate)) {
         const auto tenths = (frames * 10 + sample_rate - 1) / sample_rate;
         throw runtime::CapacityError("LFM2-Audio encodes at most " + seconds_text(limit) +
-                                     " s of audio in one pass (lfm2_audio.max_pass_seconds), and " + what + " " +
+                                     " s of audio in one pass (lfm2_audio.max_pass_duration_sec), and " + what + " " +
                                      seconds_text(static_cast<double>(tenths) / 10) + " s; " + remedy);
     }
 }
@@ -131,7 +162,10 @@ runtime::SessionOptions validate_session_setup(
                                                                        : "LFM2-Audio s2s runs offline or streaming");
     }
 
-    runtime::validate_spec_backed_session_options(options, contract, kFamily, kModelName);
+    auto validation_options = options;
+    validation_options.options.erase("lfm2_audio.max_pass_duration_sec");
+    validation_options.options.erase("lfm2_audio.max_pass_seconds");
+    runtime::validate_spec_backed_session_options(validation_options, contract, kFamily, kModelName);
     return options;
 }
 
@@ -153,7 +187,17 @@ std::shared_ptr<const Lfm2AudioComponents> select_components(
 void reject_options(const runtime::TaskRequest & request, std::initializer_list<const char *> names, const char * task) {
     for (const char * name : names) {
         if (request.options.count(name) != 0) {
-            throw std::runtime_error(std::string("LFM2-Audio ") + task + " does not take request option " + name);
+            throw runtime::InvalidRequestError(std::string("LFM2-Audio ") + task + " does not take request option " + name);
+        }
+    }
+}
+
+// Conversation history is for S2S. Other artifacts stay ignored, as before.
+void reject_history(const runtime::TaskRequest & request, const char * task) {
+    for (const auto & artifact : request.input_artifacts) {
+        if (artifact.id.rfind("lfm2_audio.", 0) == 0) {
+            throw runtime::InvalidRequestError(std::string("LFM2-Audio ") + task + " takes no conversation history, so no " + artifact.id +
+                                               " artifact");
         }
     }
 }
@@ -182,20 +226,6 @@ bool check_turn_end(const Lfm2SpeechGenerator & generator, size_t frames, size_t
 // cut off and kept, with a warning, as liquid-audio's generate_interleaved
 // keeps what it generated when max_new_tokens runs out. Either way it needs
 // speech. Returns whether max_tokens cut it.
-bool check_reply_end(const Lfm2InterleavedGenerator & generator, size_t frames, int64_t max_steps) {
-    if (frames == 0) {
-        throw std::runtime_error(generator.ended() ? "LFM2-Audio replied without speech"
-                                                   : "LFM2-Audio reached max_tokens before the reply spoke; raise max_tokens");
-    }
-
-    if (generator.ended()) {
-        return false;
-    }
-
-    warn("the reply reached max_tokens=" + std::to_string(max_steps) + " and is cut off there; raise max_tokens for the rest");
-    return true;
-}
-
 std::shared_ptr<const Lfm2AudioOutputComponents> select_output_components(
     const std::shared_ptr<const Lfm2AudioAssets> & assets,
     const std::shared_ptr<const Lfm2AudioComponents> & components,
@@ -231,10 +261,6 @@ std::string model_language(const Lfm2AudioComponents & components) {
     throw std::runtime_error("LFM2-Audio has prompts for en or ja checkpoints, not general.languages = [" + listed + "]");
 }
 
-bool is_ascii_alnum(unsigned char value) {
-    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
-}
-
 // Chunk transcripts are joined with a space only after ASCII text and before
 // an ASCII word, so Japanese text stays unbroken.
 void append_chunk_text(std::string & merged, std::string chunk) {
@@ -244,14 +270,15 @@ void append_chunk_text(std::string & merged, std::string chunk) {
     }
 
     if (!merged.empty() && static_cast<unsigned char>(merged.back()) < 0x80 &&
-        is_ascii_alnum(static_cast<unsigned char>(chunk.front()))) {
+        text::is_ascii_alnum(static_cast<unsigned char>(chunk.front()))) {
         merged.push_back(' ');
     }
 
     merged += chunk;
 }
 
-// Fixed chunks of audio_chunk_seconds. A short tail joins the previous chunk.
+// Fixed chunks of audio_chunk_seconds. A short tail and the chunk before it
+// split their audio evenly; joined, they would pass audio_chunk_seconds.
 std::vector<runtime::TimeSpan> plan_fixed_chunks(int64_t samples, int64_t chunk_samples) {
     std::vector<runtime::TimeSpan> spans;
     for (const auto & chunk : audio::plan_audio_chunks(samples, {chunk_samples, chunk_samples})) {
@@ -260,8 +287,9 @@ std::vector<runtime::TimeSpan> plan_fixed_chunks(int64_t samples, int64_t chunk_
 
     const auto min_samples = static_cast<int64_t>(kMinChunkSeconds * kSampleRate);
     if (spans.size() > 1 && spans.back().end_sample - spans.back().start_sample < min_samples) {
-        spans.pop_back();
-        spans.back().end_sample = samples;
+        auto & before = spans[spans.size() - 2];
+        before.end_sample = (before.start_sample + samples) / 2;
+        spans.back().start_sample = before.end_sample;
     }
 
     return spans;
@@ -294,11 +322,12 @@ Lfm2AudioSession::Lfm2AudioSession(
       task_(std::move(task)),
       assets_(std::move(assets)),
       contract_(std::move(contract)),
+      cpu_repack_(parse_cpu_repack(RuntimeSessionBase::options())),
       components_(select_components(assets_, RuntimeSessionBase::options())),
       tokenizer_(components_->vocabulary),
       features_(components_->encoder.n_mels, execution_context().config().threads),
-      encoder_(components_->mmproj, components_->encoder, execution_context()),
-      backbone_(components_->model, components_->backbone, execution_context()),
+      encoder_(components_->mmproj, components_->encoder, execution_context(), cpu_repack_),
+      backbone_(components_->model, components_->backbone, execution_context(), nullptr, 0, 0, cpu_repack_),
       language_(model_language(*components_)),
       prompt_(make_lfm2_asr_prompt(tokenizer_, language_)),
       vad_model_path_(runtime::find_option(RuntimeSessionBase::options().options, {"lfm2_audio.vad_model_path"})
@@ -328,8 +357,15 @@ void Lfm2AudioSession::prepare(const runtime::SessionPreparationRequest & reques
 }
 
 Lfm2AudioSession::RequestOptions Lfm2AudioSession::parse_request_options(const runtime::TaskRequest & request) const {
-    runtime::validate_spec_backed_request_options(request.options, require_contract(contract_), kModelName);
-    reject_options(request, {"temperature", "top_k", "seed", "text_chunk_mode", "text_chunk_size", "stream_frames_per_event"}, "ASR");
+    auto validation_options = request.options;
+    validation_options.erase("audio_chunk_duration_sec");
+    validation_options.erase("audio_chunk_seconds");
+    runtime::validate_spec_backed_request_options(validation_options, require_contract(contract_), kModelName);
+    reject_options(request,
+        {"temperature", "top_k", "seed", "text_temperature", "text_top_k", "text_chunk_mode", "text_chunk_size", "stream_frames_per_event",
+         "return_codes"},
+        "ASR");
+    reject_history(request, "ASR");
 
     RequestOptions out;
     out.max_tokens = runtime::parse_positive_i64_option(request.options, {"max_tokens"}, out.max_tokens);
@@ -371,15 +407,14 @@ std::vector<runtime::TimeSpan> Lfm2AudioSession::plan_chunks(
     const auto requested = audio::parse_audio_chunk_seconds_override(request.options);
     const double seconds = requested ? *requested : std::min<double>(kDefaultChunkSeconds, max_pass_seconds_);
     if (!std::isfinite(seconds) || seconds < kMinChunkSeconds) {
-        throw std::runtime_error("LFM2-Audio audio_chunk_seconds must be at least 1");
+        throw std::runtime_error("LFM2-Audio audio_chunk_duration_sec must be at least 1");
     }
 
     const auto chunk_samples = static_cast<int64_t>(std::llround(seconds * kSampleRate));
     // Before any chunk is planned or encoded, so vad is held to the setting
-    // rather than to its spans. fixed can make the last chunk up to a second
-    // longer (a shorter tail joins it), which the limit lets through.
-    require_one_pass(std::min(total, chunk_samples), kSampleRate, max_pass_seconds_, "audio_chunk_seconds allows chunks of up to",
-                     "lower audio_chunk_seconds, or raise the limit");
+    // rather than to its spans.
+    require_one_pass(std::min(total, chunk_samples), kSampleRate, max_pass_seconds_, "audio_chunk_duration_sec allows chunks of up to",
+                     "lower audio_chunk_duration_sec, or raise the limit");
     if (mode == audio::AudioChunkMode::Auto && total <= chunk_samples) {
         return {{0, total}};
     }
@@ -397,8 +432,12 @@ std::vector<runtime::TimeSpan> Lfm2AudioSession::plan_chunks(
 runtime::IOfflineVoiceTaskSession & Lfm2AudioSession::vad_session() {
     if (vad_session_ == nullptr) {
         runtime::ModelLoadRequest load_request;
-        load_request.model_path = vad_model_path_;
-        vad_model_ = engine::models::silero_vad::load_silero_vad_model(load_request);
+        // The default model is looked up beside the library only here, when the VAD is loaded, so
+        // the auto policy above keeps falling back to fixed chunks when the working directory lacks it.
+        load_request.model_path = vad_model_path_ == default_vad_model_path()
+                                      ? engine::assets::resolve_bundled_asset(vad_model_path_)
+                                      : vad_model_path_;
+        vad_model_ = runtime::load_vad_model(load_request);
         auto session = vad_model_->create_task_session(
             {runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
             runtime::SessionOptions{RuntimeSessionBase::options().backend, {}});
@@ -483,6 +522,7 @@ Lfm2AudioTtsSession::Lfm2AudioTtsSession(
       task_(std::move(task)),
       assets_(std::move(assets)),
       contract_(std::move(contract)),
+      cpu_repack_(parse_cpu_repack(RuntimeSessionBase::options())),
       components_(select_components(assets_, RuntimeSessionBase::options())),
       output_(select_output_components(assets_, components_, RuntimeSessionBase::options())),
       tokenizer_(components_->vocabulary),
@@ -492,9 +532,16 @@ Lfm2AudioTtsSession::Lfm2AudioTtsSession(
           execution_context(),
           components_->mmproj,
           output_->depthformer.codebooks,
-          output_->depthformer.audio_vocab_size),
-      depthformer_(output_->vocoder, output_->depthformer, execution_context()),
-      detokenizer_(output_->detokenizer, output_->vocoder, output_->detokenizer_config, execution_context()),
+          output_->depthformer.audio_vocab_size,
+          cpu_repack_),
+      depthformer_(output_->vocoder, output_->depthformer, execution_context(), cpu_repack_),
+      detokenizer_(
+          output_->detokenizer,
+          output_->vocoder,
+          output_->detokenizer_config,
+          execution_context(),
+          Lfm2DetokenizerRuntime::kDefaultChunkFrames,
+          cpu_repack_),
       language_(model_language(*components_)) {
     components_->model->release_storage();
     components_->mmproj->release_storage();
@@ -526,8 +573,9 @@ Lfm2AudioTtsSession::RequestOptions Lfm2AudioTtsSession::parse_request(const run
         throw std::runtime_error("LFM2-Audio TTS requires text_input");
     }
 
+    reject_options(request, {"audio_chunk_mode", "audio_chunk_duration_sec", "audio_chunk_seconds", "text_temperature", "text_top_k", "return_codes"}, "TTS");
     runtime::validate_spec_backed_request_options(request.options, require_contract(contract_), kModelName);
-    reject_options(request, {"audio_chunk_mode", "audio_chunk_seconds"}, "TTS");
+    reject_history(request, "TTS");
 
     std::string language = request.text_input->language;
     if (const auto option = runtime::find_option(request.options, {"language"})) {
@@ -653,8 +701,6 @@ void Lfm2AudioTtsSession::start_stream(const runtime::TaskRequest & request) {
     reset();
     auto stream = std::make_unique<Stream>();
     stream->options = parse_request(request);
-    stream->audio.sample_rate = output_->detokenizer_config.sample_rate;
-    stream->audio.channels = 1;
     stream_ = std::move(stream);
 }
 
@@ -757,29 +803,58 @@ Lfm2AudioChatSession::Lfm2AudioChatSession(
       task_(std::move(task)),
       assets_(std::move(assets)),
       contract_(std::move(contract)),
+      cpu_repack_(parse_cpu_repack(RuntimeSessionBase::options())),
+      conversation_slots_(parse_conversation_cache_slots(RuntimeSessionBase::options())),
       components_(select_components(assets_, RuntimeSessionBase::options())),
       output_(select_output_components(assets_, components_, RuntimeSessionBase::options())),
       tokenizer_(components_->vocabulary),
       features_(components_->encoder.n_mels, execution_context().config().threads),
-      encoder_(components_->mmproj, components_->encoder, execution_context()),
+      encoder_(components_->mmproj, components_->encoder, execution_context(), cpu_repack_),
       backbone_(
           components_->model,
           components_->backbone,
           execution_context(),
           components_->mmproj,
           output_->depthformer.codebooks,
-          output_->depthformer.audio_vocab_size),
-      depthformer_(output_->vocoder, output_->depthformer, execution_context()),
-      detokenizer_(output_->detokenizer, output_->vocoder, output_->detokenizer_config, execution_context()),
+          output_->depthformer.audio_vocab_size,
+          cpu_repack_,
+          conversation_slots_),
+      depthformer_(output_->vocoder, output_->depthformer, execution_context(), cpu_repack_),
+      detokenizer_(
+          output_->detokenizer,
+          output_->vocoder,
+          output_->detokenizer_config,
+          execution_context(),
+          Lfm2DetokenizerRuntime::kDefaultChunkFrames,
+          cpu_repack_),
       language_(model_language(*components_)),
       max_pass_seconds_(parse_max_pass_seconds(RuntimeSessionBase::options())) {
     components_->model->release_storage();
     components_->mmproj->release_storage();
     output_->vocoder->release_storage();
     output_->detokenizer->release_storage();
+    bind_chat("LFM2-Audio", [this](const runtime::TaskRequest & request, chat::HistoryMode history_mode) {
+        require_prepared("LFM2-Audio chat");
+        auto options = std::make_shared<RequestOptions>(parse_request(request));
+        options->retain_questions = options->return_codes || history_mode == chat::HistoryMode::Conversation;
+        chat::UserTurn turn;
+        turn.max_audio_seconds = max_pass_seconds_;
+        turn.output_sample_rate = output_->detokenizer_config.sample_rate;
+        turn.language = language_;
+        turn.history_format = lfm2_history_format(reply_checkpoint());
+        turn.max_reply_steps = options->reply.max_steps;
+        turn.return_codes = options->return_codes;
+        turn.history_prefix_steps = [this, options](const std::vector<chat::ConversationTurn> & history) {
+            return options->text_steps = lfm2_chat_prompt_text_steps(tokenizer_, options->system_prompt, history);
+        };
+        turn.reply = [this, options](const runtime::AudioBuffer & input, const std::vector<chat::ConversationTurn> & history) {
+            return bind_reply(start_reply(*options, input, history), *options);
+        };
+        return turn;
+    });
 }
 
-Lfm2AudioChatSession::~Lfm2AudioChatSession() = default;
+Lfm2AudioChatSession::~Lfm2AudioChatSession() { chat::TaskSession::reset(); }
 
 std::string Lfm2AudioChatSession::family() const {
     return kFamily;
@@ -799,8 +874,8 @@ void Lfm2AudioChatSession::prepare(const runtime::SessionPreparationRequest & re
 }
 
 Lfm2AudioChatSession::RequestOptions Lfm2AudioChatSession::parse_request(const runtime::TaskRequest & request) const {
+    reject_options(request, {"audio_chunk_mode", "audio_chunk_duration_sec", "audio_chunk_seconds", "text_chunk_mode", "text_chunk_size"}, "s2s");
     runtime::validate_spec_backed_request_options(request.options, require_contract(contract_), kModelName);
-    reject_options(request, {"audio_chunk_mode", "audio_chunk_seconds", "text_chunk_mode", "text_chunk_size"}, "s2s");
 
     if (const auto language = runtime::find_option(request.options, {"language"});
         language.has_value() && *language != "auto" && *language != language_) {
@@ -828,235 +903,182 @@ Lfm2AudioChatSession::RequestOptions Lfm2AudioChatSession::parse_request(const r
         throw std::runtime_error("LFM2-Audio temperature and top_k must not be negative");
     }
 
+    auto & text_sampling = out.reply.text_sampling;
+    text_sampling.temperature = runtime::parse_finite_float_option(request.options, {"text_temperature"}).value_or(text_sampling.temperature);
+    text_sampling.top_k = runtime::parse_int_option(request.options, {"text_top_k"}).value_or(static_cast<int>(text_sampling.top_k));
+    if (text_sampling.temperature < 0.0f || text_sampling.top_k < 0) {
+        throw std::runtime_error("LFM2-Audio text_temperature and text_top_k must not be negative");
+    }
+
     sampling.seed = runtime::parse_u64_option(request.options, {"seed"}).value_or(runtime::random_u64_seed());
     out.stream_frames_per_event =
         runtime::parse_positive_i64_option(request.options, {"stream_frames_per_event"}, kDefaultStreamFramesPerEvent);
+    if (const auto value = runtime::find_option(request.options, {"return_codes"})) {
+        // The parser's only runtime_error is a value it does not read.
+        try {
+            out.return_codes = runtime::parse_bool_option(*value, "return_codes");
+        } catch (const std::runtime_error & error) {
+            throw runtime::InvalidRequestError(error.what());
+        }
+    }
+
     return out;
 }
 
+Lfm2ReplyCheckpoint Lfm2AudioChatSession::reply_checkpoint() const {
+    return {language_, output_->depthformer.codebooks, output_->depthformer.audio_vocab_size, components_->backbone.vocab_size};
+}
+
 // The user's turn goes in the way ASR takes its audio, under the chat system
-// prompt (liquid-audio's demo, ChatState).
+// prompt and after the earlier turns, as liquid-audio's ChatState holds them
+// (chat.h). Each question goes through the encoder on its own: liquid-audio
+// encodes them in one batch, whose padding the encoder masks.
+//
+// An earlier question with the very samples of one the session kept for a
+// conversation takes that encoder output: on a session, the encoder gives the
+// same bits for the same samples. The new question is always encoded.
 std::unique_ptr<Lfm2InterleavedGenerator> Lfm2AudioChatSession::start_reply(
-    const RequestOptions & options, const runtime::AudioBuffer & audio) {
-    require_one_pass(frame_count(audio), audio.sample_rate, max_pass_seconds_, "the question is", "send a shorter one, or raise the limit");
-    const auto features = features_.extract(lfm2_audio_mono_16k(audio));
-    auto embeddings = encoder_.encode(features);
-    auto prompt = make_lfm2_spoken_prompt(tokenizer_, options.system_prompt).with_audio(embeddings.tokens);
+    const RequestOptions & options, const runtime::AudioBuffer & audio, const std::vector<chat::ConversationTurn> & conversation_history) {
+    reused_questions_ = 0;
+    // A request that may have a next turn keeps its questions for it, if the
+    // session keeps any conversations.
+    const bool conversation = conversation_slots_ > 0 && (!conversation_history.empty() || options.retain_questions);
+    std::vector<EncodedQuestion> questions;
+    // The prompt's steps so far: a conversation past the limit encodes no
+    // more questions.
+    int64_t steps = options.text_steps;
+    Lfm2AudioEmbeddings embeddings;
+    const auto encode = [&](const runtime::AudioBuffer & question, bool earlier) {
+        auto samples = lfm2_audio_mono_16k(question);
+        const EncodedQuestion * kept = nullptr;
+        for (auto list = questions_.begin(); earlier && kept == nullptr && list != questions_.end(); ++list) {
+            const auto found =
+                std::find_if(list->begin(), list->end(), [&](const EncodedQuestion & q) { return same_samples(*q.samples, samples); });
+            if (found != list->end()) {
+                kept = &*found;
+            }
+        }
+
+        EncodedQuestion entry;
+        if (kept != nullptr) {
+            entry = *kept;
+            ++reused_questions_;
+        } else {
+            entry.encoded = std::make_shared<const Lfm2AudioEmbeddings>(encoder_.encode(features_.extract(samples)));
+            entry.samples = std::make_shared<const std::vector<float>>(std::move(samples));
+        }
+
+        const auto & encoded = *entry.encoded;
+        embeddings.hidden_size = encoded.hidden_size;
+        embeddings.tokens += encoded.tokens;
+        embeddings.values.insert(embeddings.values.end(), encoded.values.begin(), encoded.values.end());
+        steps += encoded.tokens;
+        const auto tokens = encoded.tokens;
+        if (conversation) {
+            questions.push_back(std::move(entry));
+        }
+
+        return tokens;
+    };
+
+    std::vector<Lfm2ChatTurn> history;
+    for (const auto & turn : conversation_history) {
+        history.push_back({encode(turn.question, true), turn.reply});
+        require_lfm2_conversation_room(steps, true, options.reply.max_steps);
+    }
+
+    const auto question_tokens = encode(audio, false);
+    auto prompt = make_lfm2_chat_prompt(tokenizer_, options.system_prompt, history, question_tokens);
     debug_dump("prompt_ids.i32", prompt.input_ids.data(), prompt.input_ids.size() * sizeof(int32_t));
     debug::trace_log_scalar("lfm2_audio.session.audio_tokens", embeddings.tokens);
+    debug::trace_log_scalar("lfm2_audio.session.reused_questions", reused_questions_);
+
+    // A first turn runs as S2S always has. A later one holds the whole
+    // conversation, which the chunked prefill takes without the one-shot
+    // prefill's prompt^2 attention scores.
+    auto reply = options.reply;
+    if (!history.empty()) {
+        require_lfm2_conversation_room(static_cast<int64_t>(prompt.input_ids.size()), false, reply.max_steps);
+        reply.prefill = Lfm2Prefill::Chunked;
+    }
+
+    if (conversation) {
+        keep_questions(std::move(questions));
+    }
 
     return std::make_unique<Lfm2InterleavedGenerator>(
-        backbone_, depthformer_, tokenizer_, std::move(prompt), std::move(embeddings), output_->depthformer.end_of_audio(), options.reply);
+        backbone_, depthformer_, tokenizer_, std::move(prompt), std::move(embeddings), output_->depthformer.end_of_audio(), reply);
+}
+
+// `questions`, the earlier ones then the new one, replace the kept questions
+// of their conversation: of the kept lists whose last question they ask too
+// (the turn before's new question, or this one when the turn runs again), the
+// one that holds the most of the earlier ones, the most recent on a tie.
+// Without one, they are a new conversation's, and the least recent beyond the
+// slots is dropped.
+void Lfm2AudioChatSession::keep_questions(std::vector<EncodedQuestion> questions) {
+    const auto among = [](const EncodedQuestion & kept, auto first, auto last) {
+        return std::any_of(first, last, [&](const EncodedQuestion & q) {
+            return q.samples == kept.samples || same_samples(*q.samples, *kept.samples);
+        });
+    };
+    const auto earlier = std::prev(questions.end());
+    auto continued = questions_.end();
+    std::ptrdiff_t most = -1;
+    for (auto list = questions_.begin(); list != questions_.end(); ++list) {
+        if (among(list->back(), questions.begin(), questions.end())) {
+            const auto held = std::count_if(
+                list->begin(), list->end(), [&](const EncodedQuestion & kept) { return among(kept, questions.begin(), earlier); });
+            if (held > most) {
+                most = held;
+                continued = list;
+            }
+        }
+    }
+
+    if (continued != questions_.end()) {
+        questions_.erase(continued);
+    }
+
+    questions_.insert(questions_.begin(), std::move(questions));
+    if (questions_.size() > conversation_slots_) {
+        questions_.pop_back();
+    }
+}
+
+int64_t Lfm2AudioChatSession::resumed_prefill_steps() const {
+    return backbone_.resumed_prefill_steps();
+}
+
+int64_t Lfm2AudioChatSession::reused_questions() const {
+    return reused_questions_;
 }
 
 bool Lfm2AudioChatSession::reached_max_tokens() const {
-    return reached_max_tokens_;
+    return reply_limited();
 }
 
-runtime::TaskResult Lfm2AudioChatSession::run(const runtime::TaskRequest & request) {
-    require_prepared("LFM2-Audio run()");
-    reached_max_tokens_ = false;
-    if (!request.audio_input.has_value()) {
-        throw std::runtime_error("LFM2-Audio s2s requires audio_input");
-    }
-
-    const auto wall_start = std::chrono::steady_clock::now();
-    const auto options = parse_request(request);
-    const auto generator = start_reply(options, *request.audio_input);
-
-    // The frame that ends the audio is a marker, not sound, and so is one that
-    // picked end-of-audio for another codebook (lfm2_speaks).
-    const int32_t end_of_audio = output_->depthformer.end_of_audio();
-    std::vector<int32_t> tokens;
-    std::vector<std::vector<int32_t>> frames;
-    while (auto step = generator->next()) {
-        if (step->codes.empty()) {
-            tokens.push_back(step->token);
-        } else if (lfm2_speaks(step->codes, end_of_audio)) {
-            frames.push_back(std::move(step->codes));
-        }
-    }
-
-    reached_max_tokens_ = check_reply_end(*generator, frames.size(), options.reply.max_steps);
-    debug::trace_log_scalar("lfm2_audio.session.text_tokens", static_cast<int64_t>(tokens.size()));
-    debug::trace_log_scalar("lfm2_audio.session.audio_frames", static_cast<int64_t>(frames.size()));
-
-    // A character the reply's bytes leave open stays in `bytes` and is
-    // dropped, as the stream drops it.
-    auto bytes = tokenizer_.decode(tokens);
-    runtime::TaskResult result;
-    result.audio_output = runtime::AudioBuffer{output_->detokenizer_config.sample_rate, 1, detokenizer_.decode(frames)};
-    result.text_output = runtime::Transcript{lfm2_take_text(bytes), language_};
-    debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
-    return result;
-}
-
-// The user's audio as it comes, then the reply: its frames, decoded as they
-// come by the detokenizer's stream, the ISTFT that turns their rows into final
-// samples, and its text.
-struct Lfm2AudioChatSession::Stream {
-    RequestOptions options;
-    runtime::AudioBuffer input;
-    std::unique_ptr<Lfm2InterleavedGenerator> generator;
-    bool done = false;
-    size_t frames = 0;
-    std::unique_ptr<Lfm2StreamingIstft> istft;
-    Lfm2StreamedText text;       // the reply's text, and what of it is in events
-    runtime::AudioBuffer audio;  // everything emitted
-};
-
-runtime::StreamingPolicy Lfm2AudioChatSession::streaming_policy() const {
-    runtime::StreamingPolicy policy;
-    policy.input = runtime::StreamingInputKind::AudioChunks;
-    policy.output = runtime::StreamingOutputKind::PullEvents;
-    // The user's turn is only collected, so the chunk size does not matter.
-    policy.preferred_audio_chunk_seconds = 0.1;
-    return policy;
-}
-
-void Lfm2AudioChatSession::start_stream(const runtime::TaskRequest & request) {
-    require_prepared("LFM2-Audio start_stream()");
-    reached_max_tokens_ = false;
-    if (task_.mode != runtime::RunMode::Streaming) {
-        throw std::runtime_error("LFM2-Audio start_stream() needs a streaming session");
-    }
-
-    // The driver feeds the request's audio, if it has any, as chunks.
-    reset();
-    auto stream = std::make_unique<Stream>();
-    stream->options = parse_request(request);
-    stream->audio.sample_rate = output_->detokenizer_config.sample_rate;
-    stream->audio.channels = 1;
-    stream_ = std::move(stream);
-}
-
-runtime::StreamEvent Lfm2AudioChatSession::process_audio_chunk(const runtime::AudioChunk & chunk) {
-    if (stream_ == nullptr) {
-        throw std::runtime_error("LFM2-Audio streaming has not been started");
-    }
-
-    auto & st = *stream_;
-    if (st.generator != nullptr || st.done) {
-        throw std::runtime_error("LFM2-Audio s2s takes no more audio once the reply has started");
-    }
-
-    if (chunk.sample_rate <= 0 || chunk.channels <= 0 || chunk.samples.size() % static_cast<size_t>(chunk.channels) != 0) {
-        throw std::runtime_error("LFM2-Audio audio chunks need a positive sample rate and channel count and whole frames");
-    }
-
-    if (st.input.samples.empty() && st.input.sample_rate == 0) {
-        st.input.sample_rate = chunk.sample_rate;
-        st.input.channels = chunk.channels;
-    } else if (chunk.sample_rate != st.input.sample_rate || chunk.channels != st.input.channels) {
-        throw std::runtime_error("LFM2-Audio audio chunk format changed during the stream");
-    }
-
-    st.input.samples.insert(st.input.samples.end(), chunk.samples.begin(), chunk.samples.end());
-    // As soon as the question is too long, rather than once it has all come.
-    require_one_pass(frame_count(st.input), st.input.sample_rate, max_pass_seconds_, "the question so far is",
-                     "send a shorter one, or raise the limit");
-    return {};
-}
-
-// The reply starts once the driver pulls, after the user's audio has all
-// come. Each event's samples are final (see the TTS stream) and its text is
-// what the reply wrote since the last event, in whole characters.
-std::optional<runtime::StreamEvent> Lfm2AudioChatSession::next_stream_event() {
-    if (stream_ == nullptr) {
-        throw std::runtime_error("LFM2-Audio streaming has not been started");
-    }
-
-    auto & st = *stream_;
-    if (st.done) {
-        return std::nullopt;
-    }
-
+std::unique_ptr<chat::Reply> Lfm2AudioChatSession::bind_reply(std::shared_ptr<Lfm2InterleavedGenerator> generator, const RequestOptions & options) {
+    auto source = std::move(generator);
+    chat::ReplySource inference{
+        [source] { return source->next(); },
+        [source] { return source->ended(); },
+        [this](const std::vector<int32_t> & tokens) { return tokenizer_.decode(tokens); }, {}};
+    auto istft = std::make_shared<std::optional<Lfm2StreamingIstft>>();
     const auto & config = output_->detokenizer_config;
-    if (st.generator == nullptr) {
-        if (st.input.samples.empty()) {
-            throw std::runtime_error("LFM2-Audio s2s streaming received no audio");
-        }
-
-        st.generator = start_reply(st.options, st.input);
-        detokenizer_.start_stream();
-        st.istft = std::make_unique<Lfm2StreamingIstft>(detokenizer_.window(), config.hop_length);
-    }
-
-    const int32_t end_of_audio = output_->depthformer.end_of_audio();
-    std::vector<std::vector<int32_t>> frames;
-    std::vector<int32_t> tokens;
-    bool reply_over = false;
-    while (frames.size() < static_cast<size_t>(st.options.stream_frames_per_event)) {
-        auto step = st.generator->next();
-        if (!step.has_value()) {
-            reply_over = true;
-            break;
-        }
-
-        if (step->codes.empty()) {
-            tokens.push_back(step->token);
-        } else if (lfm2_speaks(step->codes, end_of_audio)) {
-            frames.push_back(std::move(step->codes));
-        }
-    }
-
-    std::vector<float> samples;
-    if (!frames.empty()) {
-        st.frames += frames.size();
-        const auto rows = static_cast<int64_t>(frames.size()) * config.upsample;
-        samples = st.istft->push(detokenizer_.stream(frames), rows);
-    }
-
-    if (reply_over) {
-        reached_max_tokens_ = check_reply_end(*st.generator, st.frames, st.options.reply.max_steps);
-        const auto rest = st.istft->finish();
-        samples.insert(samples.end(), rest.begin(), rest.end());
-        st.done = true;
-    }
-
-    // Tokens are bytes, so their text adds up token by token, and a character
-    // split across tokens waits for the event that completes it. Bytes that
-    // make no character are U+FFFD, and one the reply leaves open (as a cut at
-    // max_tokens can) is left out, as offline.
-    runtime::StreamEvent event;
-    if (auto delta = st.text.add(tokenizer_.decode(tokens)); !delta.empty()) {
-        event.partial_text = runtime::Transcript{std::move(delta), language_};
-    }
-
-    if (!samples.empty()) {
-        runtime::AudioBuffer chunk{config.sample_rate, 1, std::move(samples)};
-        runtime::append_audio_buffer(st.audio, chunk);
-        event.audio_output = std::move(chunk);
-    }
-
-    return event;
-}
-
-void Lfm2AudioChatSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
-    // As for TTS: the driver forwards what next_stream_event returns.
-    (void)sink;
-}
-
-runtime::TaskResult Lfm2AudioChatSession::finish_stream() {
-    if (stream_ == nullptr) {
-        throw std::runtime_error("LFM2-Audio streaming has not been started");
-    }
-
-    // The text the events carried: a stream finished before its reply is
-    // over leaves out a character the reply has not finished.
-    runtime::TaskResult result;
-    result.audio_output = std::move(stream_->audio);
-    result.text_output = runtime::Transcript{stream_->text.text(), language_};
-    reset();
-    return result;
-}
-
-void Lfm2AudioChatSession::reset() {
-    stream_.reset();
-}
-
-runtime::TaskResult Lfm2AudioChatSession::finalize() {
-    return {};
+    chat::ReplyCodec audio{config.sample_rate, 1,
+        [this](const chat::AudioCodes & frames) { return detokenizer_.decode(frames); },
+        [this, istft] {
+            detokenizer_.start_stream();
+            istft->emplace(detokenizer_.window(), output_->detokenizer_config.hop_length);
+        },
+        [this, istft](const chat::AudioCodes & frames) {
+            return istft->value().push(detokenizer_.stream(frames), static_cast<int64_t>(frames.size()) * output_->detokenizer_config.upsample);
+        },
+        [istft] { return istft->value().finish(); }};
+    chat::ReplyConfig reply_config{output_->depthformer.end_of_audio(), static_cast<size_t>(options.stream_frames_per_event), language_, options.reply.max_steps};
+    reply_config.publish_text_immediately = false;
+    return std::make_unique<chat::Reply>(std::move(inference), std::move(audio), std::move(reply_config));
 }
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_lfm2_audio_loader() {
@@ -1096,6 +1118,22 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_lfm2_audio_loader() {
     class Loader final : public runtime::IVoiceModelLoader {
     public:
         std::string family() const override { return kFamily; }
+
+        runtime::PackageLoadTarget resolve_package_load(const assets::ModelPackage & package) const override {
+            runtime::PackageLoadTarget out{kFamily, package.root, {}, {}};
+            if (package.format == "gguf") {
+                for (const auto & file : package.files) {
+                    if (file.extension() != ".gguf") continue;
+                    const auto name = file.filename().string();
+                    const char * option = "lfm2_audio.model_gguf";
+                    if (name.rfind("mmproj-", 0) == 0) option = "lfm2_audio.mmproj_gguf";
+                    else if (name.rfind("vocoder-", 0) == 0) option = "lfm2_audio.vocoder_gguf";
+                    else if (name.rfind("tokenizer-", 0) == 0) option = "lfm2_audio.detokenizer_gguf";
+                    out.session_options.emplace(option, file.generic_string());
+                }
+            }
+            return out;
+        }
 
         bool can_load(const runtime::ModelLoadRequest & request) const override {
             if (request.family_hint && *request.family_hint != kFamily) {

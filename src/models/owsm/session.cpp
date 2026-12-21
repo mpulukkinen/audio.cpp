@@ -66,7 +66,11 @@ public:
     }
 
     void prepare(const runtime::SessionPreparationRequest & request) override {
-        runtime::validate_spec_backed_request_options(request.options, *contract_, "OWSM v4");
+        auto validation_options = request.options;
+        validation_options.erase("num_beams");
+        validation_options.erase("beam_size");
+        (void)runtime::find_option(request.options, {"num_beams", "beam_size"});
+        runtime::validate_spec_backed_request_options(validation_options, *contract_, "OWSM v4");
         mark_prepared();
     }
 
@@ -77,7 +81,10 @@ public:
 private:
     runtime::TaskResult transcribe(const runtime::TaskRequest & request, bool streaming) {
         require_prepared("OWSM v4 run");
-        runtime::validate_spec_backed_request_options(request.options, *contract_, "OWSM v4");
+        auto validation_options = request.options;
+        validation_options.erase("num_beams");
+        validation_options.erase("beam_size");
+        runtime::validate_spec_backed_request_options(validation_options, *contract_, "OWSM v4");
         if (!request.audio_input) {
             throw std::runtime_error("OWSM v4 requires audio input");
         }
@@ -95,9 +102,9 @@ private:
             runtime::find_option(request.options, {"condition_on_previous_text"}).value_or("false"),
             "condition_on_previous_text");
         const auto max_tokens = runtime::parse_i64_option(request.options, {"max_tokens"}).value_or(0);
-        const auto beam_size = runtime::parse_i64_option(request.options, {"beam_size"}).value_or(1);
+        const auto beam_size = runtime::parse_i64_option(request.options, {"num_beams", "beam_size"}).value_or(1);
         if (beam_size < 1 || beam_size > assets_->config.vocabulary_size) {
-            throw std::runtime_error("OWSM v4 beam_size must be positive and no larger than the vocabulary");
+            throw std::runtime_error("OWSM v4 num_beams must be positive and no larger than the vocabulary");
         }
         if (max_tokens < 0 || max_tokens > assets_->config.max_decode_tokens) {
             throw std::runtime_error("OWSM v4 max_tokens must be between 0 and 374");
@@ -107,11 +114,7 @@ private:
         auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             input.samples, input.sample_rate, input.channels, input.sample_rate);
         if (input.sample_rate != 16000) {
-            const auto resampled = audio::try_resample_mono_soxr(mono, input.sample_rate, 16000, {});
-            if (!resampled) {
-                throw std::runtime_error("OWSM v4 requires SOXR for resampling; provide 16 kHz audio");
-            }
-            mono = *resampled;
+            mono = audio::resample_mono_soxr_or_sinc(mono, input.sample_rate, 16000, {});
         }
         if (mono.empty()) {
             throw std::runtime_error("OWSM v4 audio input is empty");
@@ -250,6 +253,13 @@ private:
                 "chunk=" + std::to_string(chunk.index) +
                 " samples=" + std::to_string(chunk.valid_samples) +
                 " tokens=" + std::to_string(decoded.tokens.size()));
+        }
+        if (input.sample_rate != 16000) {
+            const double scale = static_cast<double>(input.sample_rate) / 16000;
+            for (auto & segment : result.speech_segments) {
+                segment.span.start_sample = std::llround(segment.span.start_sample * scale);
+                segment.span.end_sample = std::llround(segment.span.end_sample * scale);
+            }
         }
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
         return result;

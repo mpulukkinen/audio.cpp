@@ -3,6 +3,7 @@
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/io/binary.h"
 #include "engine/framework/io/json.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 
 #include <cmath>
@@ -134,6 +135,12 @@ void apply_options(
         }
         out.cfg_scale = *value;
     }
+    if (const auto value = runtime::parse_finite_float_option(options, {"lyrics_guidance_scale"})) {
+        if (*value < 0.0F || *value > 20.0F) {
+            throw std::runtime_error("Yue2 lyrics_guidance_scale must be in [0,20]");
+        }
+        out.lyrics_guidance_scale = *value;
+    }
     out.generation.ode_steps =
         runtime::parse_positive_i64_option(options, {"num_inference_steps"}, Yue2GenerationConfig{}.ode_steps);
     if (out.generation.ode_steps <= 0) {
@@ -231,7 +238,7 @@ Yue2Request parse_yue2_request(const runtime::TaskRequest & request, const Yue2G
         throw std::runtime_error("Yue2 does not consume audio_input");
     }
     if (!request.input_artifacts.empty()) {
-        throw std::runtime_error("Yue2 does not consume input artifacts");
+        throw runtime::InvalidRequestError("Yue2 does not consume input artifacts");
     }
     Yue2Request out;
     out.generation = defaults;

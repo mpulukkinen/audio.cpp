@@ -13,6 +13,7 @@ namespace {
 void emit_if_nonempty(const engine::runtime::StreamEvent & event, const StreamEventSink & sink) {
     if (event.voice_activity.empty() &&
         !event.partial_text.has_value() &&
+        !event.partial_text_snapshot.has_value() &&
         !event.audio_output.has_value() &&
         event.named_audio_outputs.empty() &&
         event.speaker_turns.empty() &&
@@ -109,7 +110,18 @@ void pull_stream_events(
         if (!event.has_value()) {
             break;
         }
-        emit_if_nonempty(*event, sink);
+        try {
+            emit_if_nonempty(*event, sink);
+        } catch (...) {
+            // A failed write (e.g. a disconnected client) stops the pull loop
+            // outside the session. Release any unfinished generation state.
+            try {
+                session.reset();
+            } catch (...) {
+                // Preserve the original sink error.
+            }
+            throw;
+        }
     }
 }
 

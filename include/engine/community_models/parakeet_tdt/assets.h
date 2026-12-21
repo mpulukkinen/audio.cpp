@@ -8,9 +8,12 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace engine::community_models::parakeet_tdt {
+
+struct ParakeetImplementation;
 
 struct ParakeetFrontendConfig {
     int64_t sample_rate = 16000;
@@ -20,6 +23,11 @@ struct ParakeetFrontendConfig {
     int64_t hop_length = 160;
     float preemphasis = 0.97f;
     float log_zero_guard = 5.9604644775390625e-8f;
+};
+
+enum class ParakeetSubsamplingScaleMode {
+    Legacy,
+    FromConfig,
 };
 
 struct ParakeetFastConformerConfig {
@@ -33,9 +41,16 @@ struct ParakeetFastConformerConfig {
     int64_t subsampling_kernel = 3;
     int64_t subsampling_stride = 2;
     int64_t max_position_embeddings = 5000;
+    // Old packages rely on the unconditional loader fold, including packages
+    // whose converter already compensated for it. Only marked packages opt in.
+    ParakeetSubsamplingScaleMode subsampling_scale_mode = ParakeetSubsamplingScaleMode::Legacy;
+    bool scale_input = true;
 };
 
 struct ParakeetConfig {
+    std::string variant;
+    std::string word_timestamp_mode = "default";
+    std::vector<int32_t> punctuation_token_ids;
     std::string model_type;
     int64_t vocab_size = 8193;
     int64_t blank_token_id = 8192;
@@ -49,6 +64,7 @@ struct ParakeetConfig {
 };
 
 struct ParakeetTDTAssets {
+    const ParakeetImplementation * impl = nullptr;
     assets::ResourceBundle resources;
     ParakeetConfig config;
     std::shared_ptr<const assets::TensorSource> source;
@@ -56,6 +72,7 @@ struct ParakeetTDTAssets {
     std::vector<uint8_t> special_token_ids;
 };
 
-std::shared_ptr<const ParakeetTDTAssets> load_parakeet_assets(const std::filesystem::path & model_path);
+std::shared_ptr<const ParakeetTDTAssets> load_parakeet_assets(
+    const std::filesystem::path & model_path, std::string_view family = "parakeet_tdt");
 
 }  // namespace engine::community_models::parakeet_tdt

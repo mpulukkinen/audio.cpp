@@ -27,12 +27,19 @@ struct OobleckAudioVaeConfig {
     bool final_tanh = false;
     std::string encoder_prefix = "encoder";
     std::string decoder_prefix = "decoder";
+    // Additional residual units use repeated dilation cycles of 1, 3, 9.
+    int64_t decoder_pre_units = 0;
+    int64_t decoder_extra_units = 0;
+    // Per stride, in the same order as strides; empty preserves zero padding.
+    std::vector<int64_t> decoder_output_padding;
 };
 
 struct OobleckAudioVaeRuntimeOptions {
     size_t graph_arena_bytes = 512ull * 1024ull * 1024ull;
     size_t weight_context_bytes = 1400ull * 1024ull * 1024ull;
     assets::TensorStorageType weight_storage_type = assets::TensorStorageType::Native;
+    // Release the opposite phase's buffers, retaining its graph for reuse.
+    bool release_inactive_buffers = false;
 };
 
 class OobleckAudioVaeRuntime {

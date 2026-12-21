@@ -24,6 +24,7 @@ class BackendWeightStore;
 
 namespace engine::core {
 class ConstantTensorCache;
+class ExecutionContext;
 }
 
 namespace engine::models::vibevoice_asr {
@@ -48,6 +49,25 @@ struct VibeVoiceTokenizerStreamingState {
     std::vector<std::vector<float>> caches;
     void reset();
     void set_to_zero();
+};
+
+// Acoustic-only use of the VibeVoice codec. The execution context outlives
+// the codec. Callers provide separate state for each stream.
+class VibeVoiceAcousticCodec final {
+public:
+    VibeVoiceAcousticCodec(const assets::TensorSource & source, VibeVoiceTokenizerConfig config,
+        const std::string & encoder_prefix, const std::string & decoder_prefix,
+        core::ExecutionContext & execution, assets::TensorStorageType storage);
+    ~VibeVoiceAcousticCodec();
+
+    VibeVoiceTokenizerLatents encode(const std::vector<float> & waveform,
+        VibeVoiceTokenizerStreamingState & state, bool final);
+    runtime::AudioBuffer decode(const VibeVoiceTokenizerLatents & latents,
+        VibeVoiceTokenizerStreamingState & state);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 struct VibeVoiceTokenizerBlockWeights {
@@ -98,8 +118,8 @@ public:
         core::BackendType backend_type,
         int device,
         int threads,
-        size_t weight_context_bytes = 256ull * 1024ull * 1024ull,
-        size_t constant_context_bytes = 128ull * 1024ull * 1024ull,
+        size_t weight_context_bytes = 8ull * 1024ull * 1024ull,
+        size_t constant_context_bytes = 16ull * 1024ull * 1024ull,
         assets::TensorStorageType weight_storage_type = assets::TensorStorageType::Native);
 
     ~VibeVoiceTokenizerWeightsRuntime();

@@ -1,9 +1,14 @@
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/assets/gguf_metadata_cache.h"
+#include "engine/framework/assets/weight_adapter.h"
+#include "engine/framework/assets/torch_bin.h"
+#include "engine/framework/core/backend.h"
 
 #include "engine/framework/io/binary.h"
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/io/json.h"
 #include "engine/framework/io/safetensors.h"
+#include "engine/framework/io/text.h"
 
 #include <gguf.h>
 
@@ -17,14 +22,46 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace engine::assets {
 namespace {
+
+enum class TensorContainer { Safetensors, Torch, Gguf };
+constexpr std::pair<std::string_view, TensorContainer> kTensorContainers[] = {
+    {".safetensors", TensorContainer::Safetensors},
+    {".pt", TensorContainer::Torch},
+    {".pth", TensorContainer::Torch},
+    {".bin", TensorContainer::Torch},
+    {".ckpt", TensorContainer::Torch},
+    {".gguf", TensorContainer::Gguf},
+};
+
+// Identifies a tensor container from its leading bytes. Returns nullopt when the file is unreadable or
+// matches no known container. Torch checkpoints are not sniffed: they are ZIP or pickle streams that
+// cannot be told apart reliably from other files.
+std::optional<TensorContainer> sniff_tensor_container(const std::filesystem::path & path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    char head[9] = {};
+    in.read(head, sizeof(head));
+    const auto count = in.gcount();
+    if (count >= 4 && std::memcmp(head, "GGUF", 4) == 0) return TensorContainer::Gguf;
+    // Safetensors: little-endian u64 header size, followed by a JSON object.
+    if (count == 9 && head[8] == '{') {
+        uint64_t header_size = 0;
+        for (int i = 7; i >= 0; --i) header_size = (header_size << 8) | static_cast<unsigned char>(head[i]);
+        constexpr uint64_t kMaxHeaderBytes = 100ull * 1000 * 1000;
+        if (header_size > 0 && header_size <= kMaxHeaderBytes) return TensorContainer::Safetensors;
+    }
+    return std::nullopt;
+}
 
 constexpr int64_t kParallelF32ConvertElements = 1ll << 20;
 constexpr int64_t kF32ConvertChunkElements = 1ll << 16;
@@ -82,16 +119,8 @@ void validate_expected_shape(
     }
 }
 
-std::string lower_ascii(std::string_view value) {
-    std::string out(value);
-    for (char & ch : out) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return out;
-}
-
 bool raw_dtype_matches_ggml_type(std::string_view dtype, ggml_type type) {
-    const std::string normalized = lower_ascii(dtype);
+    const std::string normalized = engine::io::lowercase_ascii(dtype);
     return (normalized == "f32" && type == GGML_TYPE_F32) ||
            (normalized == "f16" && type == GGML_TYPE_F16) ||
            (normalized == "bf16" && type == GGML_TYPE_BF16) ||
@@ -106,11 +135,19 @@ bool raw_dtype_matches_ggml_type(std::string_view dtype, ggml_type type) {
            (normalized == "q5_k" && type == GGML_TYPE_Q5_K) ||
            (normalized == "q6_k" && type == GGML_TYPE_Q6_K) ||
            (normalized == "q8_0" && type == GGML_TYPE_Q8_0) ||
-           (normalized == "nvfp4" && type == GGML_TYPE_NVFP4);
+           (normalized == "tq2_1" && type == GGML_TYPE_TQ2_1) ||
+           (normalized == "nvfp4" && type == GGML_TYPE_NVFP4) ||
+           (normalized == "iq2_xxs" && type == GGML_TYPE_IQ2_XXS) ||
+           (normalized == "iq2_xs" && type == GGML_TYPE_IQ2_XS) ||
+           (normalized == "iq2_s" && type == GGML_TYPE_IQ2_S) ||
+           (normalized == "iq3_xxs" && type == GGML_TYPE_IQ3_XXS) ||
+           (normalized == "iq3_s" && type == GGML_TYPE_IQ3_S) ||
+           (normalized == "iq4_nl" && type == GGML_TYPE_IQ4_NL) ||
+           (normalized == "iq4_xs" && type == GGML_TYPE_IQ4_XS);
 }
 
 ggml_type parse_ggml_type_for_tensor_dtype(std::string_view dtype) {
-    const std::string normalized = lower_ascii(dtype);
+    const std::string normalized = engine::io::lowercase_ascii(dtype);
     if (normalized == "f32" || normalized == "float32") return GGML_TYPE_F32;
     if (normalized == "f16" || normalized == "float16" || normalized == "fp16") return GGML_TYPE_F16;
     if (normalized == "bf16" || normalized == "bfloat16") return GGML_TYPE_BF16;
@@ -124,12 +161,20 @@ ggml_type parse_ggml_type_for_tensor_dtype(std::string_view dtype) {
     if (normalized == "q5_0") return GGML_TYPE_Q5_0;
     if (normalized == "q5_1") return GGML_TYPE_Q5_1;
     if (normalized == "q8_0") return GGML_TYPE_Q8_0;
+    if (normalized == "tq2_1") return GGML_TYPE_TQ2_1;
     if (normalized == "q2_k") return GGML_TYPE_Q2_K;
     if (normalized == "q3_k") return GGML_TYPE_Q3_K;
     if (normalized == "q4_k") return GGML_TYPE_Q4_K;
     if (normalized == "q5_k") return GGML_TYPE_Q5_K;
     if (normalized == "q6_k") return GGML_TYPE_Q6_K;
     if (normalized == "nvfp4") return GGML_TYPE_NVFP4;
+    if (normalized == "iq2_xxs") return GGML_TYPE_IQ2_XXS;
+    if (normalized == "iq2_xs") return GGML_TYPE_IQ2_XS;
+    if (normalized == "iq2_s") return GGML_TYPE_IQ2_S;
+    if (normalized == "iq3_xxs") return GGML_TYPE_IQ3_XXS;
+    if (normalized == "iq3_s") return GGML_TYPE_IQ3_S;
+    if (normalized == "iq4_nl") return GGML_TYPE_IQ4_NL;
+    if (normalized == "iq4_xs") return GGML_TYPE_IQ4_XS;
     throw std::runtime_error("unsupported tensor dtype for GGUF: " + std::string(dtype));
 }
 
@@ -138,7 +183,7 @@ std::string dtype_for_ggml_type(ggml_type type) {
     if (name == nullptr) {
         throw std::runtime_error("GGUF tensor has an unknown ggml type");
     }
-    return lower_ascii(name);
+    return engine::io::lowercase_ascii(name);
 }
 
 void validate_raw_tensor_byte_size(std::string_view name, const core::TensorShape & shape, ggml_type type, size_t bytes) {
@@ -246,7 +291,23 @@ void set_tensor_bytes(ggml_tensor * tensor, const void * data, size_t bytes, std
     if (bytes != ggml_nbytes(tensor)) {
         throw std::runtime_error("backend tensor byte size mismatch for " + std::string(name));
     }
-    ggml_backend_tensor_set(tensor, data, 0, bytes);
+    ggml_backend_buffer_t buffer = tensor->view_src != nullptr ? tensor->view_src->buffer : tensor->buffer;
+    if (buffer == nullptr || ggml_backend_buffer_is_host(buffer) || !core::is_hip_buffer(buffer)) {
+        ggml_backend_tensor_set(tensor, data, 0, bytes);
+        return;
+    }
+    // HIP device buffers are filled through a bounded host staging buffer instead of straight from
+    // the memory-mapped model file. On ROCm iGPUs without XNACK (Strix Halo, gfx1151) large direct
+    // copies leave the pageable source pages registered with the GPU, the file pages are never
+    // released, and the load crawls once they approach the memory limit.
+    constexpr size_t kUploadChunk = size_t{64} << 20;
+    std::vector<std::byte> staging(std::min(kUploadChunk, bytes));
+    const auto * source = static_cast<const std::byte *>(data);
+    for (size_t offset = 0; offset < bytes; offset += staging.size()) {
+        const size_t count = std::min(staging.size(), bytes - offset);
+        std::memcpy(staging.data(), source + offset, count);
+        ggml_backend_tensor_set(tensor, staging.data(), offset, count);
+    }
 }
 
 std::vector<float> decode_tensor_data_f32(std::string_view name, const TensorData & tensor) {
@@ -402,7 +463,7 @@ std::vector<std::byte> encode_f32_tensor_data(
 }
 
 bool dtype_equals(std::string_view actual, std::string_view expected) {
-    return lower_ascii(actual) == lower_ascii(expected);
+    return engine::io::lowercase_ascii(actual) == engine::io::lowercase_ascii(expected);
 }
 
 int64_t checked_element_count(std::string_view name, const std::vector<int64_t> & shape) {
@@ -828,6 +889,9 @@ public:
 
     const std::filesystem::path & source_path() const noexcept override { return source_path_; }
 
+    std::optional<std::string> file_tensor_name(std::string_view name) const override {
+        return has_tensor(name) ? std::optional<std::string>(std::string(name)) : std::nullopt;
+    }
     bool has_tensor(std::string_view name) const noexcept override {
         return info_by_name_.find(std::string(name)) != info_by_name_.end();
     }
@@ -1216,6 +1280,10 @@ public:
     bool has_tensor(std::string_view name) const noexcept override {
         return routes_.find(std::string(name)) != routes_.end();
     }
+    std::optional<std::string> file_tensor_name(std::string_view name) const override {
+        const auto route = routes_.find(std::string(name));
+        return route == routes_.end() ? std::nullopt : source_->file_tensor_name(route->second);
+    }
     TensorMetadata require_metadata(std::string_view name) const override {
         auto metadata = source_->require_metadata(require_name(name));
         metadata.name = std::string(name);
@@ -1424,7 +1492,7 @@ std::string TensorSource::require_tensor_name(
 }
 
 TensorStorageType parse_tensor_storage_type(std::string_view value) {
-    const std::string normalized = lower_ascii(value);
+    const std::string normalized = engine::io::lowercase_ascii(value);
     if (normalized == "native" || normalized == "source" || normalized == "auto" || normalized == "orig" ||
         normalized == "original") {
         return TensorStorageType::Native;
@@ -1468,8 +1536,32 @@ TensorStorageType parse_tensor_storage_type(std::string_view value) {
     if (normalized == "q8_0") {
         return TensorStorageType::Q8_0;
     }
+    if (normalized == "tq2_1") {
+        return TensorStorageType::TQ2_1;
+    }
     if (normalized == "nvfp4") {
         return TensorStorageType::NVFP4;
+    }
+    if (normalized == "iq2_xxs") {
+        return TensorStorageType::IQ2_XXS;
+    }
+    if (normalized == "iq2_xs") {
+        return TensorStorageType::IQ2_XS;
+    }
+    if (normalized == "iq2_s") {
+        return TensorStorageType::IQ2_S;
+    }
+    if (normalized == "iq3_xxs") {
+        return TensorStorageType::IQ3_XXS;
+    }
+    if (normalized == "iq3_s") {
+        return TensorStorageType::IQ3_S;
+    }
+    if (normalized == "iq4_nl") {
+        return TensorStorageType::IQ4_NL;
+    }
+    if (normalized == "iq4_xs") {
+        return TensorStorageType::IQ4_XS;
     }
     throw std::runtime_error("unsupported tensor storage type: " + std::string(value));
 }
@@ -1506,14 +1598,30 @@ ggml_type ggml_type_for_tensor_storage(TensorStorageType storage_type) {
             return GGML_TYPE_Q6_K;
         case TensorStorageType::Q8_0:
             return GGML_TYPE_Q8_0;
+        case TensorStorageType::TQ2_1:
+            return GGML_TYPE_TQ2_1;
         case TensorStorageType::NVFP4:
             return GGML_TYPE_NVFP4;
+        case TensorStorageType::IQ2_XXS:
+            return GGML_TYPE_IQ2_XXS;
+        case TensorStorageType::IQ2_XS:
+            return GGML_TYPE_IQ2_XS;
+        case TensorStorageType::IQ2_S:
+            return GGML_TYPE_IQ2_S;
+        case TensorStorageType::IQ3_XXS:
+            return GGML_TYPE_IQ3_XXS;
+        case TensorStorageType::IQ3_S:
+            return GGML_TYPE_IQ3_S;
+        case TensorStorageType::IQ4_NL:
+            return GGML_TYPE_IQ4_NL;
+        case TensorStorageType::IQ4_XS:
+            return GGML_TYPE_IQ4_XS;
     }
     throw std::runtime_error("unknown tensor storage type");
 }
 
 TensorStorageType tensor_storage_type_for_dtype(std::string_view dtype) {
-    const std::string normalized = lower_ascii(dtype);
+    const std::string normalized = engine::io::lowercase_ascii(dtype);
     if (normalized == "f32" || normalized == "float32") {
         return TensorStorageType::F32;
     }
@@ -1556,8 +1664,32 @@ TensorStorageType tensor_storage_type_for_dtype(std::string_view dtype) {
     if (normalized == "q8_0") {
         return TensorStorageType::Q8_0;
     }
+    if (normalized == "tq2_1") {
+        return TensorStorageType::TQ2_1;
+    }
     if (normalized == "nvfp4") {
         return TensorStorageType::NVFP4;
+    }
+    if (normalized == "iq2_xxs") {
+        return TensorStorageType::IQ2_XXS;
+    }
+    if (normalized == "iq2_xs") {
+        return TensorStorageType::IQ2_XS;
+    }
+    if (normalized == "iq2_s") {
+        return TensorStorageType::IQ2_S;
+    }
+    if (normalized == "iq3_xxs") {
+        return TensorStorageType::IQ3_XXS;
+    }
+    if (normalized == "iq3_s") {
+        return TensorStorageType::IQ3_S;
+    }
+    if (normalized == "iq4_nl") {
+        return TensorStorageType::IQ4_NL;
+    }
+    if (normalized == "iq4_xs") {
+        return TensorStorageType::IQ4_XS;
     }
     throw std::runtime_error("unsupported native tensor dtype: " + std::string(dtype));
 }
@@ -1580,20 +1712,41 @@ std::shared_ptr<const TensorSource> open_tensor_source(const std::filesystem::pa
     return open_tensor_source(path, TensorSourceOptions{});
 }
 
+std::optional<std::filesystem::path> find_tensor_file(
+    const std::filesystem::path & directory, std::string_view stem) {
+    for (const auto & entry : kTensorContainers) {
+        const auto candidate = directory / (std::string(stem) + std::string(entry.first));
+        if (io::is_existing_file(candidate)) return candidate;
+    }
+    return std::nullopt;
+}
+
 std::shared_ptr<const TensorSource> open_tensor_source(
     const std::filesystem::path & path, TensorSourceOptions options) {
-    const std::string file_name = lower_ascii(path.filename().string());
+    const std::string file_name = engine::io::lowercase_ascii(path.filename().string());
     static constexpr std::string_view kIndexSuffix = ".safetensors.index.json";
     if (file_name.size() >= kIndexSuffix.size() &&
         file_name.compare(file_name.size() - kIndexSuffix.size(), kIndexSuffix.size(), kIndexSuffix) == 0) {
         return open_indexed_tensor_source(path, path.parent_path(), options);
     }
-    const std::string extension = lower_ascii(path.extension().string());
-    if (extension == ".safetensors") {
-        return std::make_shared<SafeTensorSource>(path, options);
+    // The extension is authoritative when it is recognised. Otherwise (for example a content-addressed
+    // blob such as a Hugging Face cache entry, or any symlink target after canonicalisation) fall back
+    // to the file's leading bytes.
+    const std::string extension = engine::io::lowercase_ascii(path.extension().string());
+    std::optional<TensorContainer> container;
+    for (const auto & entry : kTensorContainers) {
+        if (extension == entry.first) {
+            container = entry.second;
+            break;
+        }
     }
-    if (extension == ".gguf") {
-        return std::make_shared<GgufTensorSource>(path, options);
+    if (!container) container = sniff_tensor_container(path);
+    if (container) {
+        switch (*container) {
+            case TensorContainer::Safetensors: return std::make_shared<SafeTensorSource>(path, options);
+            case TensorContainer::Torch: return open_torch_bin_tensor_source(path);
+            case TensorContainer::Gguf: return std::make_shared<GgufTensorSource>(path, options);
+        }
     }
     throw std::runtime_error("unsupported tensor source format: " + path.string());
 }
@@ -1710,21 +1863,71 @@ std::vector<std::pair<std::string, std::string>> read_gguf_embedded_sidecars(
     return result;
 }
 
-}  // namespace
+struct GgufMetadataCacheEntry {
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type modified{};
+    std::optional<std::optional<GgufEmbeddedModelSpec>> model_spec;
+    std::optional<std::vector<std::string>> sidecar_names;
+    std::optional<std::filesystem::path> materialized_root;
+};
 
-bool gguf_has_embedded_sidecars(const std::filesystem::path & path) {
-    return !read_gguf_embedded_sidecars(path, false).empty();
+struct GgufMetadataCache {
+    int depth = 0;
+    std::unordered_map<std::string, GgufMetadataCacheEntry> entries;
+};
+
+thread_local GgufMetadataCache gguf_metadata_cache;
+
+GgufMetadataCacheEntry * gguf_metadata_cache_entry(const std::filesystem::path & path) {
+    if (gguf_metadata_cache.depth == 0) return nullptr;
+    std::error_code error;
+    const auto canonical = std::filesystem::weakly_canonical(path, error);
+    if (error) return nullptr;
+    const auto size = std::filesystem::file_size(canonical, error);
+    if (error) return nullptr;
+    const auto modified = std::filesystem::last_write_time(canonical, error);
+    if (error) return nullptr;
+    auto & entry = gguf_metadata_cache.entries[canonical.string()];
+    if (entry.size != size || entry.modified != modified) {
+        entry = GgufMetadataCacheEntry{};
+        entry.size = size;
+        entry.modified = modified;
+    }
+    return &entry;
 }
 
-std::vector<std::string> gguf_embedded_sidecar_names(const std::filesystem::path & path) {
+std::vector<std::string> read_gguf_embedded_sidecar_names(const std::filesystem::path & path) {
+    auto * cached = gguf_metadata_cache_entry(path);
+    if (cached != nullptr && cached->sidecar_names.has_value()) return *cached->sidecar_names;
     const auto sidecars = read_gguf_embedded_sidecars(path, false);
     std::vector<std::string> names;
     names.reserve(sidecars.size());
     for (const auto & sidecar : sidecars) names.push_back(sidecar.first);
+    if (cached != nullptr) cached->sidecar_names = names;
     return names;
 }
 
-std::optional<GgufEmbeddedModelSpec> read_gguf_embedded_model_spec(const std::filesystem::path & path) {
+}  // namespace
+
+ScopedGgufMetadataCache::ScopedGgufMetadataCache() {
+    ++gguf_metadata_cache.depth;
+}
+
+ScopedGgufMetadataCache::~ScopedGgufMetadataCache() {
+    if (--gguf_metadata_cache.depth == 0) gguf_metadata_cache.entries.clear();
+}
+
+bool gguf_has_embedded_sidecars(const std::filesystem::path & path) {
+    return !read_gguf_embedded_sidecar_names(path).empty();
+}
+
+std::vector<std::string> gguf_embedded_sidecar_names(const std::filesystem::path & path) {
+    return read_gguf_embedded_sidecar_names(path);
+}
+
+namespace {
+
+std::optional<GgufEmbeddedModelSpec> read_gguf_embedded_model_spec_from_file(const std::filesystem::path & path) {
     ggml_context * tensor_context = nullptr;
     gguf_context * gguf = gguf_init_from_file(path.string().c_str(), gguf_init_params{true, &tensor_context});
     if (gguf == nullptr) {
@@ -1769,7 +1972,19 @@ std::optional<GgufEmbeddedModelSpec> read_gguf_embedded_model_spec(const std::fi
     return result;
 }
 
+}  // namespace
+
+std::optional<GgufEmbeddedModelSpec> read_gguf_embedded_model_spec(const std::filesystem::path & path) {
+    auto * cached = gguf_metadata_cache_entry(path);
+    if (cached != nullptr && cached->model_spec.has_value()) return *cached->model_spec;
+    auto spec = read_gguf_embedded_model_spec_from_file(path);
+    if (cached != nullptr) cached->model_spec = spec;
+    return spec;
+}
+
 std::filesystem::path materialize_gguf_sidecars(const std::filesystem::path & path) {
+    auto * cached = gguf_metadata_cache_entry(path);
+    if (cached != nullptr && cached->materialized_root.has_value()) return *cached->materialized_root;
     const auto canonical = std::filesystem::weakly_canonical(path);
     const auto sidecars = read_gguf_embedded_sidecars(canonical, true);
     if (sidecars.empty()) {
@@ -1795,6 +2010,7 @@ std::filesystem::path materialize_gguf_sidecars(const std::filesystem::path & pa
         if (!output)
             throw std::runtime_error("failed to write GGUF sidecar: " + output_path.string());
     }
+    if (cached != nullptr) cached->materialized_root = root;
     return root;
 }
 
@@ -1805,7 +2021,7 @@ std::vector<std::filesystem::path> directory_gguf_files(const std::filesystem::p
     }
     for (const auto & entry : std::filesystem::directory_iterator(directory)) {
         const auto & candidate = entry.path();
-        if (engine::io::is_existing_file(candidate) && lower_ascii(candidate.extension().string()) == ".gguf") {
+        if (engine::io::is_existing_file(candidate) && engine::io::lowercase_ascii(candidate.extension().string()) == ".gguf") {
             files.push_back(candidate);
         }
     }
@@ -1838,7 +2054,7 @@ PreparedModelDirectory prepare_model_directory(const std::filesystem::path & mod
     } else {
         throw std::runtime_error("model path does not exist: " + model_path.string());
     }
-    if (engine::io::is_existing_file(gguf_path) && lower_ascii(gguf_path.extension().string()) == ".gguf") {
+    if (engine::io::is_existing_file(gguf_path) && engine::io::lowercase_ascii(gguf_path.extension().string()) == ".gguf") {
         const auto canonical_gguf = std::filesystem::weakly_canonical(gguf_path);
         if (gguf_has_embedded_sidecars(gguf_path)) {
             return {materialize_gguf_sidecars(gguf_path), canonical_gguf};
@@ -1887,6 +2103,25 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
         source = make_weight_norm_folded_tensor_source(
             std::move(source),
             options.folded_weight_norm_patterns);
+    }
+    std::unordered_set<std::string> adapted_tensors;
+    if (options.weight_adapter) {
+        const auto & adapter = *options.weight_adapter;
+        const auto mode = options.weight_adapter_merge_mode.value_or(adapter.updates.empty()
+            ? WeightMergeMode::DeltaF32 : adapter.updates.begin()->second.merge_mode);
+        WeightAdapterBindings bindings;
+        for (const auto & tensor : source->tensors()) {
+            bindings.add(tensor.name, tensor.name);
+        }
+        for (const auto & entry : adapter.updates) {
+            if (entry.second.merge_mode != mode) {
+                throw std::runtime_error("GGUF conversion requires one adapter merge policy");
+            }
+        }
+        auto plan = bind_weight_adapter(*source, adapter, bindings, mode);
+        for (const auto & entry : plan.updates) adapted_tensors.insert(entry.first);
+        for (const auto & entry : plan.replacements) adapted_tensors.insert(entry.first);
+        source = make_weight_adapter_source(std::move(source), std::move(plan), "gguf.lora");
     }
     const auto metadata = source->tensors();
     if (metadata.empty()) {
@@ -1980,9 +2215,9 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
         gguf_set_val_str(gguf, "general.name", sidecar_root.filename().string().c_str());
         gguf_set_val_str(gguf, "audiocpp.tensor_name_format", "native");
         gguf_set_val_str(gguf, "audiocpp.source_format",
-                         inputs.size() == 1 ? lower_ascii(inputs.front().path.extension().string()).c_str() : "packed");
+                         inputs.size() == 1 ? engine::io::lowercase_ascii(inputs.front().path.extension().string()).c_str() : "packed");
         const std::string output_weight_type =
-            preserve_source_dtype ? "orig" : lower_ascii(ggml_type_name(requested_type));
+            preserve_source_dtype ? "orig" : engine::io::lowercase_ascii(ggml_type_name(requested_type));
         gguf_set_val_str(gguf, "audiocpp.weight_type", output_weight_type.c_str());
         if (convert_bnb_nf4) {
             gguf_set_val_str(gguf, "audiocpp.bnb_nf4_type", ggml_type_name(requested_bnb_nf4_type));
@@ -2043,7 +2278,7 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
                 }
                 if (!it->is_regular_file()) continue;
                 const auto & path = it->path();
-                const std::string extension = lower_ascii(path.extension().string());
+                const std::string extension = engine::io::lowercase_ascii(path.extension().string());
                 if (extension == ".safetensors" || extension == ".gguf" || extension == ".bin" ||
                     extension == ".pt" || extension == ".pth" || path == output_path ||
                     it->file_size() > kMaxEmbeddedSidecarBytes) {
@@ -2100,7 +2335,7 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
                 : ggml_type_for_tensor_dtype(item.dtype);
             const bool source_is_float = source_type == GGML_TYPE_F32 || source_type == GGML_TYPE_F16 ||
                 source_type == GGML_TYPE_BF16 || ggml_is_quantized(source_type);
-            const std::string normalized_name = lower_ascii(item.name);
+            const std::string normalized_name = engine::io::lowercase_ascii(item.name);
             const bool name_is_weight = item.name.size() >= 7 &&
                 item.name.compare(item.name.size() - 7, 7, ".weight") == 0;
             const bool is_lookup_table = normalized_name.find("embed") != std::string::npos ||
@@ -2115,8 +2350,13 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
             const bool use_override = type_override.has_value() && *type_override != TensorStorageType::Native;
             const ggml_type override_type = use_override ? ggml_type_for_tensor_storage(*type_override) : source_type;
             if (use_override && ggml_is_quantized(override_type)) {
+                // An explicit override may quantize [expert, output, input] banks.
+                // Keep the default policy and ordinary 3-D kernels unchanged.
+                const bool is_expert_bank = item.shape.size() == 3 && name_is_weight &&
+                    normalized_name.find(".mlp.experts.") != std::string::npos;
                 const bool can_quantize_override =
-                    source_is_float && item.shape.size() == 2 && item.shape.back() % ggml_blck_size(override_type) == 0;
+                    source_is_float && (item.shape.size() == 2 || is_expert_bank) &&
+                    item.shape.back() % ggml_blck_size(override_type) == 0;
                 if (!can_quantize_override) {
                     throw std::runtime_error("GGUF tensor type override cannot quantize tensor: " + item.name);
                 }
@@ -2206,7 +2446,8 @@ void convert_tensor_sources_to_gguf(const std::vector<TensorSourceInput> & input
                 RawTensorData raw;
                 if (convert_bnb_nf4 && source->has_tensor(bnb_nf4_quant_state_name(item.metadata.name))) {
                     raw = convert_bnb_nf4_weight(*source, item.metadata, item.storage_type);
-                } else if (item.storage_type == TensorStorageType::Native) {
+                } else if (item.storage_type == TensorStorageType::Native &&
+                           adapted_tensors.count(item.metadata.name) == 0) {
                     raw = source->require_tensor_data(item.metadata.name);
                 } else {
                     const auto tensor = source->require_tensor(

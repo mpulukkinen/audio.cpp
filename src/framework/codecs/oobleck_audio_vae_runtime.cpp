@@ -1,12 +1,11 @@
 #include "engine/framework/codecs/oobleck_audio_vae_runtime.h"
 
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 #include "engine/framework/modules/structural_modules.h"
-
-#include <ggml-alloc.h>
 
 #include <algorithm>
 #include <chrono>
@@ -22,14 +21,7 @@ namespace engine::codecs {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-struct GgmlContextDeleter {
-    void operator()(ggml_context * ctx) const noexcept {
-        if (ctx != nullptr) {
-            ggml_free(ctx);
-        }
-    }
-};
+constexpr int64_t kResidualDilations[]{1, 3, 9};
 
 struct OobleckResidualUnitWeights {
     modules::SnakeBeta1dWeights snake_0;
@@ -41,9 +33,7 @@ struct OobleckResidualUnitWeights {
 struct OobleckDecoderBlockWeights {
     modules::SnakeBeta1dWeights snake_0;
     modules::ConvTranspose1dWeights upsample;
-    OobleckResidualUnitWeights residual_2;
-    OobleckResidualUnitWeights residual_3;
-    OobleckResidualUnitWeights residual_4;
+    std::vector<OobleckResidualUnitWeights> residuals;
 };
 
 struct OobleckEncoderBlockWeights {
@@ -61,6 +51,7 @@ struct OobleckAudioVaeWeights {
     modules::SnakeBeta1dWeights encoder_final_snake;
     modules::Conv1dWeights encoder_out_conv;
     modules::Conv1dWeights decoder_in_conv;
+    std::vector<OobleckResidualUnitWeights> decoder_pre_units;
     std::vector<OobleckDecoderBlockWeights> decoder_blocks;
     modules::SnakeBeta1dWeights decoder_final_snake;
     modules::Conv1dWeights decoder_out_conv;
@@ -81,12 +72,25 @@ std::vector<int64_t> channel_plan(const OobleckAudioVaeConfig & config) {
 }
 
 void validate_config(const OobleckAudioVaeConfig & config) {
+    if (config.decoder_pre_units < 0 || config.decoder_extra_units < 0) {
+        throw std::runtime_error("Oobleck audio VAE decoder unit counts must be nonnegative");
+    }
     if (config.sample_rate <= 0 || config.audio_channels <= 0 || config.channels <= 0 ||
         config.encoder_latent_dim <= 0 || config.decoder_latent_dim <= 0) {
         throw std::runtime_error("Oobleck audio VAE config dimensions must be positive");
     }
     if (config.c_mults.empty() || config.c_mults.size() != config.strides.size()) {
         throw std::runtime_error("Oobleck audio VAE c_mults and strides must have matching positive sizes");
+    }
+    if (!config.decoder_output_padding.empty()) {
+        if (config.decoder_output_padding.size() != config.strides.size()) {
+            throw std::runtime_error("Oobleck audio VAE decoder_output_padding must match strides");
+        }
+        for (size_t i = 0; i < config.strides.size(); ++i) {
+            if (config.decoder_output_padding[i] < 0 || config.decoder_output_padding[i] >= config.strides[i]) {
+                throw std::runtime_error("Oobleck audio VAE decoder output padding must be smaller than stride");
+            }
+        }
     }
     if (!config.use_snake) {
         throw std::runtime_error("Oobleck audio VAE framework runtime currently supports SnakeBeta checkpoints");
@@ -232,14 +236,21 @@ OobleckDecoderBlockWeights load_decoder_block(
     assets::TensorStorageType storage_type,
     int64_t in_channels,
     int64_t out_channels,
-    int64_t stride) {
-    return {
+    int64_t stride,
+    int64_t extra_units) {
+    OobleckDecoderBlockWeights weights{
         load_snake(store, source, prefix + ".layers.0", in_channels),
         load_wn_conv_transpose1d(store, source, prefix + ".layers.1", storage_type, in_channels, out_channels, 2 * stride, true),
-        load_residual_unit(store, source, prefix + ".layers.2", storage_type, out_channels),
-        load_residual_unit(store, source, prefix + ".layers.3", storage_type, out_channels),
-        load_residual_unit(store, source, prefix + ".layers.4", storage_type, out_channels),
+        {},
     };
+    for (int64_t i = 0; i < 3 + extra_units; ++i) {
+        weights.residuals.push_back(load_residual_unit(
+            store, source, prefix + ".layers." + std::to_string(i + 2), storage_type, out_channels));
+    }
+    if (source.has_tensor(prefix + ".layers." + std::to_string(5 + extra_units) + ".layers.0.alpha")) {
+        throw std::runtime_error("Oobleck audio VAE decoder_extra_units does not match checkpoint: " + prefix);
+    }
+    return weights;
 }
 
 OobleckAudioVaeWeights load_weights(
@@ -300,6 +311,15 @@ OobleckAudioVaeWeights load_weights(
         config.decoder_latent_dim,
         7,
         true);
+    for (int64_t i = 0; i < config.decoder_pre_units; ++i) {
+        weights.decoder_pre_units.push_back(load_residual_unit(
+            *weights.store, source, join_name(config.decoder_prefix, "pre." + std::to_string(i)),
+            options.weight_storage_type, channels.back()));
+    }
+    if (source.has_tensor(join_name(config.decoder_prefix,
+            "pre." + std::to_string(config.decoder_pre_units) + ".layers.0.alpha"))) {
+        throw std::runtime_error("Oobleck audio VAE decoder_pre_units does not match checkpoint");
+    }
     weights.decoder_blocks.reserve(config.strides.size());
     for (int64_t block = static_cast<int64_t>(config.strides.size()); block > 0; --block) {
         const int64_t layer_index = static_cast<int64_t>(config.strides.size()) - block + 1;
@@ -310,7 +330,8 @@ OobleckAudioVaeWeights load_weights(
             options.weight_storage_type,
             channels[static_cast<size_t>(block)],
             channels[static_cast<size_t>(block - 1)],
-            config.strides[static_cast<size_t>(block - 1)]));
+            config.strides[static_cast<size_t>(block - 1)],
+            config.decoder_extra_units));
     }
     weights.decoder_final_snake = load_snake(
         *weights.store,
@@ -388,6 +409,7 @@ core::TensorValue decoder_block(
     int64_t in_channels,
     int64_t out_channels,
     int64_t stride,
+    int64_t output_padding,
     bool logscale) {
     auto hidden = snake_beta(ctx, input, weights.snake_0, in_channels, logscale);
     hidden = modules::ConvTranspose1dModule({
@@ -402,11 +424,11 @@ core::TensorValue decoder_block(
     hidden = modules::SliceModule({
         2,
         static_cast<int64_t>(std::ceil(static_cast<float>(stride) / 2.0F)),
-        input.shape.dims[2] * stride + stride - 2 * static_cast<int64_t>(std::ceil(static_cast<float>(stride) / 2.0F))})
+        input.shape.dims[2] * stride + stride - 2 * static_cast<int64_t>(std::ceil(static_cast<float>(stride) / 2.0F)) + output_padding})
         .build(ctx, hidden);
-    hidden = residual_unit(ctx, hidden, weights.residual_2, out_channels, 1, logscale);
-    hidden = residual_unit(ctx, hidden, weights.residual_3, out_channels, 3, logscale);
-    hidden = residual_unit(ctx, hidden, weights.residual_4, out_channels, 9, logscale);
+    for (size_t i = 0; i < weights.residuals.size(); ++i) {
+        hidden = residual_unit(ctx, hidden, weights.residuals[i], out_channels, kResidualDilations[i % 3], logscale);
+    }
     return hidden;
 }
 
@@ -459,32 +481,30 @@ class OobleckAudioVaeRuntime::Impl::EncodeGraph {
 public:
     EncodeGraph(core::ExecutionContext & execution, const OobleckAudioVaeConfig & config, const OobleckAudioVaeRuntimeOptions & options, const OobleckAudioVaeWeights & weights, int64_t frames)
         : backend_(execution.backend()),
-          backend_type_(execution.backend_type()),
           threads_(std::max(1, execution.config().threads)),
           config_(config),
-          options_(options),
           weights_(weights),
-          frames_(frames) {
+          frames_(frames),
+          graph_(execution, {"framework.oobleck_audio_vae.encode", options.graph_arena_bytes, 524288, 0}) {
         if (backend_ == nullptr || frames_ <= 0) {
             throw std::runtime_error("Oobleck audio VAE encode graph initialization failed");
         }
         build();
     }
 
-    ~EncodeGraph() {
-        if (backend_ != nullptr && graph_ != nullptr) {
-            core::release_backend_graph_resources(backend_type_, backend_, graph_);
-        }
-        if (gallocr_ != nullptr) {
-            ggml_gallocr_free(gallocr_);
-        }
-    }
-
     bool matches(int64_t frames) const noexcept {
         return frames == frames_;
     }
 
-    std::vector<float> run(const std::vector<float> & planar_audio) const {
+    void prepare() {
+        if (!graph_.allocated()) graph_.allocate_releasable();
+    }
+
+    void release_buffers() {
+        if (graph_.allocated()) graph_.release_buffers();
+    }
+
+    std::vector<float> run(const std::vector<float> & planar_audio) {
         if (static_cast<int64_t>(planar_audio.size()) != config_.audio_channels * frames_) {
             throw std::runtime_error("Oobleck audio VAE encode input shape mismatch");
         }
@@ -494,11 +514,8 @@ public:
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.encode.input_upload_ms", engine::debug::elapsed_ms(upload_start));
         core::set_backend_threads(backend_, threads_);
         const auto compute_start = Clock::now();
-        const ggml_status status = core::compute_backend_graph(backend_, graph_, nullptr, "framework.oobleck_audio_vae.encode");
+        graph_.compute();
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.encode.graph_compute_ms", engine::debug::elapsed_ms(compute_start));
-        if (status != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Oobleck audio VAE encode graph compute failed");
-        }
         const auto read_start = Clock::now();
         auto out = core::read_tensor_f32(output_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.encode.output_read_ms", engine::debug::elapsed_ms(read_start));
@@ -509,24 +526,13 @@ public:
 private:
     void build() {
         const auto start = Clock::now();
-        ggml_init_params params{options_.graph_arena_bytes, nullptr, true};
-        ctx_.reset(ggml_init(params));
-        if (ctx_ == nullptr) {
-            throw std::runtime_error("Oobleck audio VAE encode ggml context initialization failed");
-        }
-        core::ModuleBuildContext input_ctx{ctx_.get(), "framework.oobleck_audio_vae.encode.inputs", backend_type_};
-        input_ = core::make_tensor(input_ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, config_.audio_channels, frames_}));
+        auto & ctx = graph_.build_context();
+        input_ = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, config_.audio_channels, frames_}));
         ggml_set_input(input_.tensor);
-        core::ModuleBuildContext build_ctx{ctx_.get(), "framework.oobleck_audio_vae.encode", backend_type_};
-        auto output = build_graph_output(build_ctx);
+        auto output = build_graph_output(ctx);
         output_ = output.tensor;
         ggml_set_output(output_);
-        graph_ = ggml_new_graph_custom(ctx_.get(), 524288, false);
-        ggml_build_forward_expand(graph_, output_);
-        gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (gallocr_ == nullptr || !ggml_gallocr_reserve(gallocr_, graph_) || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
-            throw std::runtime_error("Oobleck audio VAE encode backend buffer allocation failed");
-        }
+        ggml_build_forward_expand(graph_.graph(), output_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.encode.graph_frames", frames_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.encode.graph_build_ms", engine::debug::elapsed_ms(start));
     }
@@ -544,50 +550,44 @@ private:
     }
 
     ggml_backend_t backend_ = nullptr;
-    core::BackendType backend_type_ = core::BackendType::Cpu;
     int threads_ = 1;
     OobleckAudioVaeConfig config_;
-    OobleckAudioVaeRuntimeOptions options_;
     const OobleckAudioVaeWeights & weights_;
     int64_t frames_ = 0;
-    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    core::PreparedGraph graph_;
     core::TensorValue input_;
     ggml_tensor * output_ = nullptr;
-    ggml_cgraph * graph_ = nullptr;
-    ggml_gallocr_t gallocr_ = nullptr;
 };
 
 class OobleckAudioVaeRuntime::Impl::DecodeGraph {
 public:
     DecodeGraph(core::ExecutionContext & execution, const OobleckAudioVaeConfig & config, const OobleckAudioVaeRuntimeOptions & options, const OobleckAudioVaeWeights & weights, int64_t batch, int64_t latent_frames)
         : backend_(execution.backend()),
-          backend_type_(execution.backend_type()),
           threads_(std::max(1, execution.config().threads)),
           config_(config),
-          options_(options),
           weights_(weights),
           batch_(batch),
-          latent_frames_(latent_frames) {
+          latent_frames_(latent_frames),
+          graph_(execution, {"framework.oobleck_audio_vae.decode", options.graph_arena_bytes, 524288, 0}) {
         if (backend_ == nullptr || batch_ <= 0 || latent_frames_ <= 0) {
             throw std::runtime_error("Oobleck audio VAE decode graph initialization failed");
         }
         build();
     }
 
-    ~DecodeGraph() {
-        if (backend_ != nullptr && graph_ != nullptr) {
-            core::release_backend_graph_resources(backend_type_, backend_, graph_);
-        }
-        if (gallocr_ != nullptr) {
-            ggml_gallocr_free(gallocr_);
-        }
-    }
-
     bool matches(int64_t batch, int64_t latent_frames) const noexcept {
         return batch == batch_ && latent_frames == latent_frames_;
     }
 
-    std::vector<float> run(const std::vector<float> & latents) const {
+    void prepare() {
+        if (!graph_.allocated()) graph_.allocate_releasable();
+    }
+
+    void release_buffers() {
+        if (graph_.allocated()) graph_.release_buffers();
+    }
+
+    std::vector<float> run(const std::vector<float> & latents) {
         if (static_cast<int64_t>(latents.size()) != batch_ * config_.decoder_latent_dim * latent_frames_) {
             throw std::runtime_error("Oobleck audio VAE latent shape mismatch");
         }
@@ -597,11 +597,8 @@ public:
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.input_upload_ms", engine::debug::elapsed_ms(upload_start));
         core::set_backend_threads(backend_, threads_);
         const auto compute_start = Clock::now();
-        const ggml_status status = core::compute_backend_graph(backend_, graph_, nullptr, "framework.oobleck_audio_vae.decode");
+        graph_.compute();
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.graph_compute_ms", engine::debug::elapsed_ms(compute_start));
-        if (status != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("Oobleck audio VAE decode graph compute failed");
-        }
         const auto read_start = Clock::now();
         auto out = core::read_tensor_f32(output_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.output_read_ms", engine::debug::elapsed_ms(read_start));
@@ -612,25 +609,14 @@ public:
 private:
     void build() {
         const auto start = Clock::now();
-        ggml_init_params params{options_.graph_arena_bytes, nullptr, true};
-        ctx_.reset(ggml_init(params));
-        if (ctx_ == nullptr) {
-            throw std::runtime_error("Oobleck audio VAE decode ggml context initialization failed");
-        }
-        core::ModuleBuildContext input_ctx{ctx_.get(), "framework.oobleck_audio_vae.decode.inputs", backend_type_};
-        input_ = core::make_tensor(input_ctx, GGML_TYPE_F32, core::TensorShape::from_dims({batch_, config_.decoder_latent_dim, latent_frames_}));
+        auto & ctx = graph_.build_context();
+        input_ = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({batch_, config_.decoder_latent_dim, latent_frames_}));
         ggml_set_input(input_.tensor);
-        core::ModuleBuildContext build_ctx{ctx_.get(), "framework.oobleck_audio_vae.decode", backend_type_};
-        auto output = build_graph_output(build_ctx);
+        auto output = build_graph_output(ctx);
         output_ = output.tensor;
         output_frames_ = output.shape.dims[2];
         ggml_set_output(output_);
-        graph_ = ggml_new_graph_custom(ctx_.get(), 524288, false);
-        ggml_build_forward_expand(graph_, output_);
-        gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (gallocr_ == nullptr || !ggml_gallocr_reserve(gallocr_, graph_) || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
-            throw std::runtime_error("Oobleck audio VAE decode backend buffer allocation failed");
-        }
+        ggml_build_forward_expand(graph_.graph(), output_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.graph_batch", batch_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.graph_latent_frames", latent_frames_);
         engine::debug::timing_log_scalar("framework.oobleck_audio_vae.decode.graph_output_frames", output_frames_);
@@ -641,6 +627,10 @@ private:
         const auto channels = channel_plan(config_);
         auto hidden = modules::Conv1dModule({config_.decoder_latent_dim, channels.back(), 7, 1, 3, 1, true})
                           .build(ctx, input_, weights_.decoder_in_conv);
+        for (size_t i = 0; i < weights_.decoder_pre_units.size(); ++i) {
+            hidden = residual_unit(ctx, hidden, weights_.decoder_pre_units[i], channels.back(),
+                kResidualDilations[i % 3], config_.snake_logscale);
+        }
         for (size_t i = 0; i < weights_.decoder_blocks.size(); ++i) {
             const int64_t block = static_cast<int64_t>(config_.strides.size() - i);
             hidden = decoder_block(
@@ -650,6 +640,7 @@ private:
                 channels[static_cast<size_t>(block)],
                 channels[static_cast<size_t>(block - 1)],
                 config_.strides[static_cast<size_t>(block - 1)],
+                config_.decoder_output_padding.empty() ? 0 : config_.decoder_output_padding[static_cast<size_t>(block - 1)],
                 config_.snake_logscale);
         }
         hidden = snake_beta(ctx, hidden, weights_.decoder_final_snake, channels.front(), config_.snake_logscale);
@@ -662,19 +653,15 @@ private:
     }
 
     ggml_backend_t backend_ = nullptr;
-    core::BackendType backend_type_ = core::BackendType::Cpu;
     int threads_ = 1;
     OobleckAudioVaeConfig config_;
-    OobleckAudioVaeRuntimeOptions options_;
     const OobleckAudioVaeWeights & weights_;
     int64_t batch_ = 0;
     int64_t latent_frames_ = 0;
     int64_t output_frames_ = 0;
-    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    core::PreparedGraph graph_;
     core::TensorValue input_;
     ggml_tensor * output_ = nullptr;
-    ggml_cgraph * graph_ = nullptr;
-    ggml_gallocr_t gallocr_ = nullptr;
 };
 
 OobleckAudioVaeRuntime::OobleckAudioVaeRuntime(
@@ -689,16 +676,37 @@ OobleckAudioVaeRuntime::OobleckAudioVaeRuntime(OobleckAudioVaeRuntime &&) noexce
 OobleckAudioVaeRuntime & OobleckAudioVaeRuntime::operator=(OobleckAudioVaeRuntime &&) noexcept = default;
 
 void OobleckAudioVaeRuntime::prepare_encode(int64_t frames) {
-    const auto & weights = impl_->require_weights();
+    if (frames <= 0) throw std::runtime_error("Oobleck audio VAE encode graph initialization failed");
+    if (impl_->options.release_inactive_buffers && impl_->decode_graph)
+        impl_->decode_graph->release_buffers();
     if (!impl_->encode_graph || !impl_->encode_graph->matches(frames)) {
-        impl_->encode_graph = std::make_unique<Impl::EncodeGraph>(*impl_->execution, impl_->config, impl_->options, weights, frames);
+        impl_->encode_graph.reset();
+        impl_->encode_graph = std::make_unique<Impl::EncodeGraph>(*impl_->execution, impl_->config,
+            impl_->options, impl_->require_weights(), frames);
+    }
+    try {
+        impl_->encode_graph->prepare();
+    } catch (...) {
+        impl_->encode_graph.reset();
+        throw;
     }
 }
 
 void OobleckAudioVaeRuntime::prepare_decode(int64_t batch, int64_t latent_frames) {
-    const auto & weights = impl_->require_weights();
+    if (batch <= 0 || latent_frames <= 0)
+        throw std::runtime_error("Oobleck audio VAE decode graph initialization failed");
+    if (impl_->options.release_inactive_buffers && impl_->encode_graph)
+        impl_->encode_graph->release_buffers();
     if (!impl_->decode_graph || !impl_->decode_graph->matches(batch, latent_frames)) {
-        impl_->decode_graph = std::make_unique<Impl::DecodeGraph>(*impl_->execution, impl_->config, impl_->options, weights, batch, latent_frames);
+        impl_->decode_graph.reset();
+        impl_->decode_graph = std::make_unique<Impl::DecodeGraph>(*impl_->execution, impl_->config,
+            impl_->options, impl_->require_weights(), batch, latent_frames);
+    }
+    try {
+        impl_->decode_graph->prepare();
+    } catch (...) {
+        impl_->decode_graph.reset();
+        throw;
     }
 }
 
