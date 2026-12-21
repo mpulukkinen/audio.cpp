@@ -1060,7 +1060,8 @@ jobs:
   hip:
     name: HIP test binaries (best-effort)
     needs: [check-release, get-version]
-    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    # The upstream DevLab self-hosted HIP runners are unavailable in this fork.
+    if: ${{ github.repository == '0xShug0/audio.cpp' && needs.check-release.outputs.should_release == 'true' }}
     permissions:
       contents: read
       actions: read
