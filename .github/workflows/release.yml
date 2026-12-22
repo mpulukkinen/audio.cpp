@@ -128,7 +128,8 @@ jobs:
   macos-metal:
     name: macOS (${{ matrix.build }})
     needs: [check-release, get-version]
-    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    # This fork supplies Windows/Linux binaries; unavailable macOS runners must not block it.
+    if: ${{ github.repository == '0xShug0/audio.cpp' && needs.check-release.outputs.should_release == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1101,7 +1102,7 @@ jobs:
         (github.ref_type == 'tag' || inputs.publish) &&
         needs.get-version.result == 'success' &&
         needs.server-config-examples.result == 'success' &&
-        needs.macos-metal.result == 'success' &&
+        (needs.macos-metal.result == 'success' || (github.repository != '0xShug0/audio.cpp' && needs.macos-metal.result == 'skipped')) &&
         needs.linux-cpu.result == 'success' &&
         needs.linux-cpu-portable.result == 'success' &&
         needs.linux-vulkan.result == 'success' &&
