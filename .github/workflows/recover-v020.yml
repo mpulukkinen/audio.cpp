@@ -1,0 +1,117 @@
+# One-off release recovery: use successful artifacts from the original tag build.
+name: Recover v0.2.0 release
+on:
+  push:
+    branches: [recover/v0.2.0-assets]
+    paths: ['.github/workflows/recover-v020.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency: release-recovery-v0.2.0
+jobs:
+  recover:
+    if: ${{ github.repository == 'mpulukkinen/audio.cpp' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: '50886397252'
+      TAG: v0.2.0
+      SOURCE_SHA: 84ddaf1d1acae1e24672c43f0d295b8a1b7a01a9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.2.0
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify original tag and artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.head_sha')" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.head_branch')" = "$TAG"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.status')" = completed
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          expected=(
+            'audio-v0.2.0-bin-macos-x64-cpu'
+            'audio-v0.2.0-bin-ubuntu-x64-cpu'
+            'audio-v0.2.0-bin-ubuntu-x64-cpu-portable'
+            'audio-v0.2.0-bin-ubuntu-x64-cuda12.8-colab'
+            'audio-v0.2.0-bin-ubuntu-x64-vulkan'
+            'audio-v0.2.0-bin-ubuntu-x64-vulkan-portable'
+            'audio-v0.2.0-bin-windows-arm64-cpu'
+            'audio-v0.2.0-bin-windows-arm64-vulkan'
+            'audio-v0.2.0-bin-windows-x64-cpu'
+            'audio-v0.2.0-bin-windows-x64-cpu-portable'
+            'audio-v0.2.0-bin-windows-x64-cuda12.4'
+            'audio-v0.2.0-bin-windows-x64-cuda13.3'
+            'audio-v0.2.0-bin-windows-x64-vulkan'
+            'audio-v0.2.0-bin-windows-x64-vulkan-portable'
+            'audio-v0.2.0-cudart-ubuntu-x64-cuda12.8'
+            'audio-v0.2.0-cudart-ubuntu-x64-cuda13.3'
+            'audio-v0.2.0-cudart-windows-x64-cuda12.4'
+            'audio-v0.2.0-cudart-windows-x64-cuda13.3'
+            'audio-v0.2.0-lib-macos-x64-cpu'
+            'audio-v0.2.0-lib-ubuntu-x64-cpu'
+            'audio-v0.2.0-lib-ubuntu-x64-cpu-portable'
+            'audio-v0.2.0-lib-ubuntu-x64-cuda12.8'
+            'audio-v0.2.0-lib-ubuntu-x64-cuda13.3'
+            'audio-v0.2.0-lib-ubuntu-x64-vulkan'
+            'audio-v0.2.0-lib-ubuntu-x64-vulkan-portable'
+            'audio-v0.2.0-lib-windows-x64-cpu'
+            'audio-v0.2.0-lib-windows-x64-cpu-portable'
+            'audio-v0.2.0-lib-windows-x64-cuda12.4'
+            'audio-v0.2.0-lib-windows-x64-cuda13.3'
+            'audio-v0.2.0-lib-windows-x64-vulkan'
+            'audio-v0.2.0-lib-windows-x64-vulkan-portable'
+            'audio-v0.2.0-server-config-examples'
+          )
+          printf '%s\n' "${expected[@]}" | sort > "$RUNNER_TEMP/expected-artifacts.txt"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | .name' | sort > "$RUNNER_TEMP/actual-artifacts.txt"
+          diff -u "$RUNNER_TEMP/expected-artifacts.txt" "$RUNNER_TEMP/actual-artifacts.txt"
+      - name: Download and package successful artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-recovery"
+          mkdir -p "$out"
+          while IFS= read -r name; do
+            stage="$RUNNER_TEMP/artifact-stage"
+            mkdir "$stage"
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$stage"
+            case "$name" in
+              *-lib-*|*-cudart-ubuntu-*|*-server-config-examples)
+                if [[ -f "$stage/$name.zip" ]]; then
+                  mv "$stage/$name.zip" "$out/"
+                else
+                  mv "$stage/$name.tar.gz" "$out/"
+                fi
+                ;;
+              *windows*)
+                (cd "$stage" && zip -qqr "$out/$name.zip" .)
+                ;;
+              *)
+                find "$stage" -maxdepth 1 -type f -name 'audiocpp_*' -exec chmod +x {} +
+                (cd "$stage" && tar -czf "$out/$name.tar.gz" .)
+                ;;
+            esac
+            rm -rf "$stage"
+          done < "$RUNNER_TEMP/expected-artifacts.txt"
+          find "$out" -maxdepth 1 -type f -printf '%f\n' | sort > "$RUNNER_TEMP/expected-assets.txt"
+          test "$(wc -l < "$RUNNER_TEMP/expected-assets.txt")" -eq 32
+      - name: Upload to draft release and verify before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-recovery"
+          shopt -s nullglob
+          assets=("$out"/*.zip "$out"/*.tar.gz)
+          test "${#assets[@]}" -eq 32
+          gh release create "$TAG" "${assets[@]}" --verify-tag --draft --title "$TAG" --generate-notes --repo "$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/uploaded-assets.txt"
+          diff -u "$RUNNER_TEMP/expected-assets.txt" "$RUNNER_TEMP/uploaded-assets.txt"
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
